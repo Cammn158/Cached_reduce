@@ -74,6 +74,12 @@ class HudSettings:
     toast_enabled: bool = True
     guard_mode: str = "auto"  # auto | on | off
     auto_guard_tokens: int = 50000
+    view_scope: str = "parallel"  # parallel | workspace | session
+    parallel_window: str = "active"  # active | today | all
+    selected_workspace: str = ""
+    include_subagents: bool = True
+    hidden_session_ids: List[str] = field(default_factory=list)
+    session_tags: dict[str, str] = field(default_factory=dict)
     session_aliases: dict[str, str] = field(default_factory=dict)
     lifetime_saved_tokens: int = 0
     lifetime_guard_rescued_tokens: int = 0
@@ -92,6 +98,22 @@ class HudSettings:
         merged = {k: raw.get(k, v) for k, v in defaults.items()}
         if not isinstance(merged.get("session_aliases"), dict):
             merged["session_aliases"] = {}
+        else:
+            merged["session_aliases"] = {str(k): str(v) for k, v in merged["session_aliases"].items()}
+        if not isinstance(merged.get("session_tags"), dict):
+            merged["session_tags"] = {}
+        else:
+            merged["session_tags"] = {str(k): str(v) for k, v in merged["session_tags"].items()}
+        if not isinstance(merged.get("hidden_session_ids"), list):
+            merged["hidden_session_ids"] = []
+        else:
+            merged["hidden_session_ids"] = [str(x) for x in merged["hidden_session_ids"] if str(x).strip()]
+        if merged.get("view_scope") not in ("parallel", "workspace", "session"):
+            merged["view_scope"] = "parallel"
+        if merged.get("parallel_window") not in ("active", "today", "all"):
+            merged["parallel_window"] = "active"
+        merged["selected_workspace"] = str(merged.get("selected_workspace") or "")
+        merged["include_subagents"] = bool(merged.get("include_subagents", True))
         return cls(**merged)
 
     def save(self, path: Path) -> None:

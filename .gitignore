@@ -4,6 +4,9 @@ __pycache__/
 .venv/
 venv/
 hud_settings.json
+filter_rules.json
+filter_events.jsonl
+hud_launcher.log
 *.tmp
 tests/_tmp*
 *.lnk

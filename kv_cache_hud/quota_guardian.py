@@ -87,8 +87,16 @@ class QuotaGuardian:
     def __init__(self, enable_os_toast: bool = True) -> None:
         self.enable_os_toast = enable_os_toast
         self._alerted_milestones: Dict[str, Set[int]] = {}
+        self._seen_warm_cycles: Set[str] = set()
         self._claimed_rescues: Set[str] = set()
         self._recent_alerts: List[Dict[str, Any]] = []
+
+    def _evict_if_needed(self) -> None:
+        if len(self._alerted_milestones) > 200:
+            for old_key in list(self._alerted_milestones.keys())[:50]:
+                self._alerted_milestones.pop(old_key, None)
+        if len(self._seen_warm_cycles) > 300:
+            self._seen_warm_cycles = set(list(self._seen_warm_cycles)[-150:])
 
     def consume_cycle_rescue(self, session_id: str, prev_touch_ts: float) -> bool:
         cycle_key = f"{session_id}:{int(prev_touch_ts)}"
@@ -97,20 +105,21 @@ class QuotaGuardian:
         milestones = self._alerted_milestones.get(cycle_key)
         if not milestones or not (milestones & {90, 30}):
             return False
-        if len(self._claimed_rescues) >= 50:
+        if len(self._claimed_rescues) >= 200:
             self._claimed_rescues.clear()
         self._claimed_rescues.add(cycle_key)
         return True
 
-    def evaluate(
+    def _check_session_guard(
         self,
         now: float,
-        ledger: Optional[SessionLedger],
-        fsm_out: Dict[str, object],
-        net_snap: Dict[str, object],
+        ledger: SessionLedger,
+        ttl: float,
         settings: HudSettings,
-    ) -> Dict[str, Any]:
-        last_step = ledger.steps[-1] if (ledger and ledger.steps) else None
+        allow_expired_alert: bool,
+        alias: str = "",
+    ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
+        last_step = ledger.steps[-1] if ledger.steps else None
         current_context = last_step.context_tokens if last_step else 0
 
         if settings.guard_mode == "on":
@@ -127,57 +136,93 @@ class QuotaGuardian:
                 else f"Chờ ngưỡng {settings.auto_guard_tokens // 1000}k token"
             )
 
+        if not guard_active or current_context <= 0 or ledger.last_touch_ts <= 0:
+            return guard_active, guard_reason, None
+
+        cycle_key = f"{ledger.session_id}:{int(ledger.last_touch_ts)}"
+        self._evict_if_needed()
+        if ttl > 0.0:
+            self._seen_warm_cycles.add(cycle_key)
+
+        fired = self._alerted_milestones.setdefault(cycle_key, set())
+        session_title = alias or ledger.title or ledger.agent_name or ledger.session_id[:12]
+        project_name = ledger.project_name or ""
+        prefix = f"[{project_name} · {session_title}] " if project_name and project_name != "Chưa gắn dự án" else f"[{session_title}] "
+
+        milestone: Optional[int] = None
+        level = ""
+        title = ""
+        msg = ""
+
+        if ttl <= 0.0 and 0 not in fired:
+            if allow_expired_alert:
+                milestone = 0
+                level = "CRITICAL"
+                title = f"{prefix}KV Cache {current_context // 1000}k đã hết hạn"
+                msg = (
+                    f"TTL 5 phút đã về 00:00. Gửi tin nhắn mới sẽ nạp lại {current_context:,} Fresh token. "
+                    "Dùng Handoff để mở phiên gọn nhẹ."
+                )
+        elif 0.0 < ttl <= 30.0 and 30 not in fired:
+            milestone = 30
+            level = "WARNING"
+            title = f"{prefix}Còn {int(ttl)}s trước khi rớt {current_context // 1000}k Cache"
+            msg = "Gửi bước tiếp theo để làm mới bộ đếm 5 phút trên TPU."
+        elif 30.0 < ttl <= 90.0 and 90 not in fired:
+            milestone = 90
+            level = "INFO"
+            title = f"{prefix}Cache đang nguội — còn {int(ttl)}s"
+            msg = f"Đang giữ {current_context:,} token trên TPU HBM."
+
+        if milestone is None:
+            return guard_active, guard_reason, None
+
+        fired.add(milestone)
+        triggered_alert = {
+            "id": f"{cycle_key}:{milestone}",
+            "ts": now,
+            "milestone": milestone,
+            "level": level,
+            "title": title,
+            "message": msg,
+            "session_id": ledger.session_id,
+            "session_title": session_title,
+            "project_name": project_name,
+        }
+        self._recent_alerts.append(triggered_alert)
+        if len(self._recent_alerts) > 30:
+            self._recent_alerts.pop(0)
+        if self.enable_os_toast and settings.toast_enabled and milestone in (30, 0):
+            send_windows_toast(title, msg)
+        return guard_active, guard_reason, triggered_alert
+
+    def evaluate(
+        self,
+        now: float,
+        ledger: Optional[SessionLedger],
+        fsm_out: Dict[str, object],
+        net_snap: Dict[str, object],
+        settings: HudSettings,
+    ) -> Dict[str, Any]:
+        last_step = ledger.steps[-1] if (ledger and ledger.steps) else None
+        current_context = last_step.context_tokens if last_step else 0
         ttl = float(fsm_out.get("ttl_remaining_s", 0.0))
         phase = str(fsm_out.get("phase", ""))
         total_tpu_wait = float(fsm_out.get("total_tpu_wait_s", 0.0))
         net_diag = diagnose_network_health(phase, total_tpu_wait, net_snap)
 
-        triggered_alert: Optional[Dict[str, Any]] = None
-        if ledger and guard_active and current_context > 0 and ledger.last_touch_ts > 0:
-            cycle_key = f"{ledger.session_id}:{int(ledger.last_touch_ts)}"
-            if len(self._alerted_milestones) > 20:
-                self._alerted_milestones.clear()
-            fired = self._alerted_milestones.setdefault(cycle_key, set())
-
-            milestone: Optional[int] = None
-            level = ""
-            title = ""
-            msg = ""
-
-            if ttl <= 0.0 and 0 not in fired:
-                milestone = 0
-                level = "CRITICAL"
-                title = f"KV Cache {current_context // 1000}k đã hết hạn!"
-                msg = (
-                    f"TTL 5 phút đã về 00:00. Gửi tin nhắn mới sẽ nạp lại {current_context:,} Fresh token (Cây vàng). "
-                    "Dùng Copy Handoff để mở phiên gọn nhẹ."
-                )
-            elif 0.0 < ttl <= 30.0 and 30 not in fired:
-                milestone = 30
-                level = "WARNING"
-                title = f"Còn {int(ttl)}s trước khi rớt {current_context // 1000}k Cache!"
-                msg = "Chuẩn bị gửi bước tiếp theo để làm mới bộ đếm 5 phút trên Google TPU."
-            elif 30.0 < ttl <= 90.0 and 90 not in fired:
-                milestone = 90
-                level = "INFO"
-                title = f"Cache đang nguội — còn {int(ttl)}s"
-                msg = f"Đang giữ {current_context:,} token trên TPU HBM."
-
-            if milestone is not None:
-                fired.add(milestone)
-                triggered_alert = {
-                    "id": f"{cycle_key}:{milestone}",
-                    "ts": now,
-                    "milestone": milestone,
-                    "level": level,
-                    "title": title,
-                    "message": msg,
-                }
-                self._recent_alerts.append(triggered_alert)
-                if len(self._recent_alerts) > 20:
-                    self._recent_alerts.pop(0)
-                if self.enable_os_toast and settings.toast_enabled and milestone in (30, 0):
-                    send_windows_toast(title, msg)
+        if ledger is None:
+            guard_active = settings.guard_mode == "on"
+            guard_reason = "Bật thủ công (ON)" if guard_active else "Chờ phiên hoạt động"
+            triggered_alert = None
+        else:
+            guard_active, guard_reason, triggered_alert = self._check_session_guard(
+                now=now,
+                ledger=ledger,
+                ttl=ttl,
+                settings=settings,
+                allow_expired_alert=True,
+            )
 
         return {
             "guard_active": guard_active,
@@ -189,6 +234,89 @@ class QuotaGuardian:
             "network_diagnosis": net_diag,
             "triggered_alert": triggered_alert,
             "recent_alerts": list(self._recent_alerts[-5:]),
+        }
+
+    def evaluate_all(
+        self,
+        now: float,
+        sessions: Dict[str, SessionLedger],
+        fsm_by_sid: Dict[str, Dict[str, object]],
+        active_sid: str,
+        net_snap: Dict[str, object],
+        settings: HudSettings,
+        aliases: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        aliases = aliases or {}
+        active_ledger = sessions.get(active_sid) if active_sid else None
+        active_fsm = fsm_by_sid.get(active_sid, {}) if active_sid else {}
+        phase = str(active_fsm.get("phase", ""))
+        total_tpu_wait = float(active_fsm.get("total_tpu_wait_s", 0.0))
+        net_diag = diagnose_network_health(phase, total_tpu_wait, net_snap)
+
+        ordered = sorted(
+            sessions.values(),
+            key=lambda s: float(fsm_by_sid.get(s.session_id, {}).get("ttl_remaining_s", 0.0)),
+        )
+
+        triggered_alerts: List[Dict[str, Any]] = []
+        any_guard_active = False
+        guarded_warm_count = 0
+        at_risk_context = 0
+        active_guard_reason = f"Chờ ngưỡng {settings.auto_guard_tokens // 1000}k token"
+
+        for ledger in ordered:
+            f_out = fsm_by_sid.get(ledger.session_id, {})
+            ttl = float(f_out.get("ttl_remaining_s", 0.0))
+            ctx = ledger.steps[-1].context_tokens if ledger.steps else 0
+            cycle_key = f"{ledger.session_id}:{int(ledger.last_touch_ts)}"
+            recently_expired = (
+                ledger.last_touch_ts > 0
+                and (now - ledger.last_touch_ts) <= (settings.ttl_seconds + 120.0)
+            )
+            allow_expired = (cycle_key in self._seen_warm_cycles) or recently_expired
+
+            g_active, g_reason, alert = self._check_session_guard(
+                now=now,
+                ledger=ledger,
+                ttl=ttl,
+                settings=settings,
+                allow_expired_alert=allow_expired,
+                alias=aliases.get(ledger.session_id, ""),
+            )
+            if g_active:
+                any_guard_active = True
+                if ttl > 0.0 and ctx > 0:
+                    guarded_warm_count += 1
+                    at_risk_context += ctx
+            if ledger.session_id == active_sid:
+                active_guard_reason = g_reason
+            if alert is not None:
+                triggered_alerts.append(alert)
+
+        active_ctx = (active_ledger.steps[-1].context_tokens if (active_ledger and active_ledger.steps) else 0)
+        active_ttl = float(active_fsm.get("ttl_remaining_s", 0.0))
+        primary_alert = triggered_alerts[0] if triggered_alerts else None
+        if any_guard_active and settings.guard_mode == "auto":
+            active_guard_reason = f"Đang canh {guarded_warm_count} phiên ấm (>= {settings.auto_guard_tokens // 1000}k)"
+        elif settings.guard_mode == "on":
+            active_guard_reason = f"Bật thủ công — {guarded_warm_count} phiên ấm"
+        elif settings.guard_mode == "off":
+            active_guard_reason = "Tắt thủ công (OFF)"
+
+        return {
+            "guard_active": any_guard_active or (settings.guard_mode == "on"),
+            "guard_mode": settings.guard_mode,
+            "auto_guard_tokens": settings.auto_guard_tokens,
+            "guard_reason": active_guard_reason,
+            "break_even_loss_tokens": active_ctx if active_ttl <= 0.0 else 0,
+            "potential_loss_tokens": at_risk_context or active_ctx,
+            "network_diagnosis": net_diag,
+            "triggered_alert": primary_alert,
+            "triggered_alerts": triggered_alerts,
+            "recent_alerts": list(self._recent_alerts[-8:]),
+            "monitored_sessions_count": len(sessions),
+            "guarded_warm_count": guarded_warm_count,
+            "at_risk_context_tokens": at_risk_context,
         }
 
     def trigger_test_alert(self, now: float, settings: HudSettings) -> Dict[str, Any]:

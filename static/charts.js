@@ -122,21 +122,25 @@ export function renderStepsChart(svg, tooltip, steps, mode, onFormatHtml) {
     g.addEventListener("mouseenter", () => {
       const pctC = (st.cache_ratio * 100).toFixed(1);
       const pctF = (st.fresh_ratio * 100).toFixed(1);
+      const sessLine = st.session_title
+        ? `<div class="text-muted">${onFormatHtml(st.project_name && st.project_name !== "Chưa gắn dự án" ? `${st.project_name} · ${st.session_title}` : st.session_title)}</div>`
+        : "";
       const reasonLine = st.is_cache_miss
         ? `<div class="text-yellow">Rớt Cache: ${onFormatHtml(st.miss_reason || "MISS")}</div>`
         : "";
       const bloatLine = st.is_bloat
-        ? `<div style="color:#f97316">[BLOAT] +${fmtTok(st.delta_context)} tok</div>`
+        ? `<div style="color:#f97316">Tăng đột biến +${fmtTok(st.delta_context)} tok</div>`
         : "";
       tooltip.innerHTML =
-        `<div><strong>Step #${st.step_index}</strong> (${fmtClock(st.timestamp)})</div>` +
+        `<div><strong>Bước #${st.step_index}</strong> · ${fmtClock(st.timestamp)}</div>` +
+        sessLine +
         `<div class="text-green">Cache: ${fmtTok(st.cache_read_tokens)} (${pctC}%)</div>` +
         `<div class="text-red">Fresh: ${fmtTok(st.input_tokens)} (${pctF}%)</div>` +
-        `<div>Output: ${fmtTok(st.output_tokens)} | ${st.total_latency_s}s</div>` +
+        `<div>Output: ${fmtTok(st.output_tokens)} · ${st.total_latency_s}s</div>` +
         reasonLine +
         bloatLine;
       tooltip.classList.remove("hidden");
-      const leftPct = Math.min(78, Math.max(2, (cx / W) * 100 - 8));
+      const leftPct = Math.min(76, Math.max(2, (cx / W) * 100 - 8));
       tooltip.style.left = `${leftPct}%`;
       tooltip.style.top = "8px";
     });

@@ -165,6 +165,45 @@ class TestStepFSM(unittest.TestCase):
         prof = build_latency_profile([rec])
         self.assertGreater(prof["p50_s"], 90.0)
 
+    def test_update_all_tracks_concurrent_sessions_independently(self) -> None:
+        fsm = StepLifecycleFSM(ttl_seconds=300.0, slow_tpu_seconds=90.0)
+        s1 = SessionLedger(
+            session_id="s1",
+            transcript_path=Path("s1.jsonl"),
+            not_fully_idle=True,
+            db_status="CASCADE_RUN_STATUS_RUNNING",
+            last_touch_ts=1000.0,
+            pending_hint="TOOL_LOCAL",
+            pending_tools=["run_command"],
+            pending_hint_ts=1000.0,
+        )
+        s2 = SessionLedger(
+            session_id="s2",
+            transcript_path=Path("s2.jsonl"),
+            not_fully_idle=False,
+            db_status="CASCADE_RUN_STATUS_IDLE",
+            last_touch_ts=1050.0,
+            pending_hint="IDLE",
+        )
+        sessions = {"s1": s1, "s2": s2}
+        net = {
+            "delta_out_bytes": 0,
+            "delta_in_bytes": 0,
+            "delta_acked_bytes": 0,
+            "estats_enabled": True,
+            "ack_pending": False,
+            "active_remote_ip": "172.217.1.1",
+        }
+        res1 = fsm.update_all(1010.0, sessions, {}, net, {"active_tool_procs": []}, active_sid="s1")
+        self.assertEqual(res1["s1"]["phase"], PHASE_TOOL)
+        self.assertAlmostEqual(res1["s1"]["tool_elapsed_s"], 10.0, places=1)
+        self.assertAlmostEqual(res1["s2"]["ttl_remaining_s"], 300.0, places=1)
+
+        # Switching active focus to s2 must NOT reset s1's running timer
+        res2 = fsm.update_all(1015.0, sessions, {}, net, {"active_tool_procs": []}, active_sid="s2")
+        self.assertEqual(res2["s1"]["phase"], PHASE_TOOL)
+        self.assertAlmostEqual(res2["s1"]["tool_elapsed_s"], 15.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

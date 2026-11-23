@@ -47,8 +47,9 @@ Mỗi khi bước sau giữ được KV Cache từ bước trước, `Fresh Inpu
 > - **`Copy Handoff`:** Tự động gom mục tiêu, tệp vừa sửa và bước dở dang của phiên hiện tại thành một bản tóm tắt gọn (`~1.5k – 3k` token) rồi chép sẵn vào Clipboard.
 > - **`Test Chuông`:** Bấm để thử ngay âm thanh cảnh báo trên trình duyệt kèm thông báo nổi Windows Toast.
 > - **`Chuông: Bật` / `Chuông: Tắt`:** Bật hoặc tắt nhanh âm thanh cảnh báo.
+> - **`Tắt HUD`:** Đóng sạch tiến trình HUD chạy nền và gỡ icon ở khay Taskbar.
 
-### 2.2. Khung Tiến Trình Chu Trình 1 Step (4 ô nối tiếp)
+### 2.2. Khung Tiến Trình Chu Trình 1 Step & Dock Đa Phiên Song Song
 
 Khung này luôn nằm ở phía trên để bạn biết ngay tại giây hiện tại Agent và server Google đang làm gì:
 
@@ -64,16 +65,16 @@ Khung này luôn nằm ở phía trên để bạn biết ngay tại giây hiệ
 >   2. Phát hiện dấu hiệu **đứt/nghẽn TCP cục bộ** (`NETWORK_STALL_SUSPECTED`).
 >   3. **Cache đã hết hạn (`00:00`)** trên một phiên ngữ cảnh lớn — cảnh báo để bạn không gõ nhầm câu ngắn làm đốt hết Fresh Quota.
 
-### 2.3. Thanh Chọn Môi Trường & Phiên
+### 2.3. Thanh Chọn Phạm Vi, Môi Trường & Phiên
 
-- **`Windows Host` / `WSL2`:** Chuyển nguồn giám sát socket giữa Windows và các distro WSL2 (chỉ truy vấn `ss -tin` trong WSL2 khi distro đó đang `Running`).
-- **`Guard: STANDBY` / `Guard: ACTIVE (>=50k)`:** Báo trạng thái bộ bảo vệ tự động theo ngưỡng token (mặc định tự bật khi ngữ cảnh đạt từ `50,000` token trở lên).
-- **`Tự bám Tab`:** Khi bật sáng, HUD tự động nhảy theo tab hội thoại đang chạy hoặc vừa cập nhật mới nhất trong IDE.
-- **Dropdown phiên + `Ghim` + `Đổi tên`:** Cho phép khóa cứng màn hình vào một phiên cụ thể hoặc đặt tên gợi nhớ tiếng Việt riêng cho dễ theo dõi.
+- **`Đa phiên` / `Theo dự án` / `Đơn phiên`:** Chuyển phạm vi thống kê trên giao diện giữa tổng hợp nhiều phiên đang mở song song (`Đang mở 2h` / `Hôm nay` / `Tất cả`), lọc theo một Workspace cụ thể, hoặc tập trung sâu vào 1 phiên duy nhất (có tùy chọn **`Gộp subagent`**).
+- **`Windows` / `WSL2`:** Chuyển nguồn giám sát socket giữa Windows và các distro WSL2 (chỉ truy vấn `ss -tin` trong WSL2 khi distro đó đang `Running`).
+- **`Guard: chờ` / `Guard: ACTIVE (>=50k)`:** Báo trạng thái bộ bảo vệ tự động theo ngưỡng token (mặc định tự bật khi ngữ cảnh đạt từ `50,000` token trở lên).
+- **`Tự bám` + Dropdown phiên + `Ghim` + `Đổi tên` + `Xóa`:** Cho phép bám tự động tab đang chạy, khóa cứng phiên, đặt tên gợi nhớ, hoặc ẩn/dọn lịch sử phiên cũ an toàn.
 
 ---
 
-## 3. Giải Thích Chi Tiết 4 Tab Chức Năng
+## 3. Giải Thích Chi Tiết 5 Tab Chức Năng
 
 ### 3.1. Tab 1 — `Tổng quan` (Bảng điều khiển chính)
 
@@ -103,32 +104,36 @@ Khung này luôn nằm ở phía trên để bạn biết ngay tại giây hiệ
 > - **Dấu `!` màu cam trên đỉnh cột:** Bước có nhãn **`[BLOAT]`** làm ngữ cảnh phình đột biến `>= 15,000` token chỉ trong 1 bước (thường do lệnh in log quá dài hoặc đọc file quá lớn).
 > - **Nút `Chế độ: Token` / `Chế độ: Tỉ lệ %`:** Đổi qua lại giữa xem chiều cao cột theo tổng token tăng dần hoặc theo tỉ lệ `%` chuẩn hóa `100%`. Rê chuột vào từng cột để xem chi tiết bước đó.
 
-### 3.2. Tab 2 — `Độ trễ & Monitor` (Kiểm soát Mạng & Công tắc Bảo vệ)
+### 3.2. Tab 2 — `Dự án & Tiến độ` (Quản lý Workspace, Dọn lịch sử & Handoff)
 
-1. **`Công tắc 1: Tối ưu Giữ Kết Nối Mạng OS (TCP Keep-Alive)`:**
-   - Đọc và hiển thị minh bạch giá trị thực tế đang lưu trong Windows Registry (`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\KeepAliveTime`) và WSL2.
-   - Mặc định Windows là `7,200,000 ms` (2 giờ), dễ bị router Wi-Fi hoặc NAT ngắt kết nối ngầm khi TPU suy luận lâu `> 90s`.
-   - Bấm **`Bật Tối Ưu (15s)`** để hạ xuống `15,000 ms` (cần mở qua `run_hud_admin.bat`, hoặc sao chép lệnh PowerShell mà giao diện hiển thị sẵn); bấm **`Khôi Phục Mặc Định (2 giờ)`** để xóa key trả Windows về nguyên bản; bấm **`Kiểm tra lại`** để đối chiếu kết quả trực tiếp từ hệ điều hành.
-   - Dòng **`Chẩn đoán đường truyền live`** đối chiếu `Established`, `Stalled`, `Retransmits` và `RTT` khi chờ quá `45s` để báo rõ mạng đang sạch hay đang nghẽn.
-2. **`Công tắc 2: Bảo vệ Quota Tự động theo Ngưỡng Token`:**
-   - Cho phép chọn `Auto` (tự bật khi đạt ngưỡng, mặc định `50,000` token), `ON` (luôn bật) hoặc `OFF`, đồng thời bật/tắt riêng âm thanh Web Audio và Windows Toast Notification.
-3. **Đồ thị & Bảng trực tiếp phía dưới:**
-   - Biểu đồ đường real-time `In (KB/s)` (xanh lá), `Out (KB/s)` (xanh lơ), `RTT (ms)` (vàng).
-   - Danh sách mọi kết nối TCP `:443` của `language_server.exe` tới các IP Google Edge và danh sách các tiến trình con `Tool Local` đang chạy.
+- **Dự án theo Workspace:** Tổng hợp `Fresh Đốt`, `Cache Read`, tỉ lệ Cache Hit và trạng thái chạy theo từng thư mục dự án.
+- **Danh sách phiên & Dọn lịch sử cũ:** Phân loại nguyên nhân rớt cache (`TTL_TIMEOUT`, `MODEL_CHANGE`, `SOCKET_ENDPOINT_SWITCH`, `CONTEXT_TRUNCATION_OR_RESET`), hỗ trợ gắn tag/đặt tên và ẩn/dọn phiên cũ an toàn (**luôn khóa bảo vệ mọi phiên đang chạy**).
+- **Chuyển ngữ cảnh (Smart Handoff Summary):** Bấm vào bất kỳ phiên nào để sinh bản tóm tắt gọn nhẹ rồi bấm **`Copy Tóm tắt`** mang sang phiên mới khi hết TTL.
 
 ### 3.3. Tab 3 — `Từng bước` (Step Inspector)
 
 - Bảng nhật ký chi tiết toàn bộ các bước `#step_index` từ mới nhất đến cũ nhất trong phiên.
 - Hỗ trợ 4 nút lọc nhanh: **`Tất cả`**, **`Chỉ Cây vàng`**, **`Bloat >15k`**, **`Chậm >90s`** để truy vết ngay lệnh `run_command` hoặc `read_file` nào làm phình ngữ cảnh và tốn Fresh Input nhất.
 
-### 3.4. Tab 4 — `Đa phiên & Cắt lỗ` (Quản lý Tổng hợp & Handoff)
+### 3.4. Tab 4 — `Mạng & Cảnh báo` (Kiểm soát Mạng & Công tắc Bảo vệ)
 
-- **Thống kê Đa phiên & Nguyên nhân Cây vàng:** Gom toàn bộ các cuộc hội thoại trong máy, thống kê tổng `Fresh Đốt`, tổng `Cache Read` tiết kiệm được, và phân loại rõ bao nhiêu lần rớt cache đến từ 4 nguyên nhân:
-  1. `Hết TTL 5p` (`TTL_TIMEOUT`)
-  2. `Đổi Model` (`MODEL_CHANGE`)
-  3. `Đổi IP / Rớt Socket` (`SOCKET_ENDPOINT_SWITCH`)
-  4. `Nén / Sửa Prefix` (`CONTEXT_TRUNCATION_OR_RESET`)
-- **Trình Tạo Smart Handoff Summary:** Bấm vào bất kỳ phiên nào trong bảng để tự động tạo bản tóm tắt chuyển phiên gọn nhẹ ở khung bên phải, rồi bấm **`Copy Tóm tắt`** để dán sang phiên mới.
+1. **`Giữ kết nối TCP (Keep-Alive)`:**
+   - Đọc và hiển thị minh bạch giá trị thực tế đang lưu trong Windows Registry (`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\KeepAliveTime`) và WSL2.
+   - Mặc định Windows là `7,200,000 ms` (2 giờ), dễ bị router Wi-Fi hoặc NAT ngắt kết nối ngầm khi TPU suy luận lâu `> 90s`.
+   - Bấm **`Bật Tối Ưu (15s)`** để hạ xuống `15,000 ms` (cần mở qua `run_hud_admin.bat`, hoặc sao chép lệnh PowerShell mà giao diện hiển thị sẵn); bấm **`Khôi Phục Mặc Định (2 giờ)`** để trả Windows về nguyên bản; bấm **`Kiểm tra lại`** để đối chiếu kết quả trực tiếp từ hệ điều hành.
+   - Dòng **`Chẩn đoán đường truyền live`** đối chiếu `Established`, `Stalled`, `Retransmits` và `RTT` khi chờ quá `45s` để báo rõ mạng đang sạch hay đang nghẽn.
+2. **`Cảnh báo TTL đa phiên`:**
+   - Cho phép chọn `Auto` (tự bật khi đạt ngưỡng, mặc định `50,000` token), `ON` (luôn bật) hoặc `OFF`, đồng thời bật/tắt riêng âm thanh Web Audio và Windows Toast Notification cho toàn bộ các phiên đang giữ cache ấm.
+3. **Đồ thị & Bảng trực tiếp phía dưới:**
+   - Biểu đồ đường real-time `In (KB/s)` (xanh lá), `Out (KB/s)` (xanh lơ), `RTT (ms)` (vàng).
+   - Danh sách mọi kết nối TCP `:443` của `language_server.exe` tới các IP Google Edge và danh sách các tiến trình con `Tool Local` đang chạy.
+
+### 3.5. Tab 5 — `Điều phối & Bảo vệ` (Tier Advisor, Customizations & Preflight Filter)
+
+- **Cố vấn Tầng Model & Quota (`Tier Advisor`):** Đánh giá theo thời gian thực xem model hiện hành (`HEAVY` / `MID` / `LIGHT`) có đang dư tải hoặc kẹt vòng lặp sửa lỗi hay không, đồng thời xét trạng thái **KV Cache đang ấm** để chỉ gợi ý hạ tầng khi không gây mất cache oan; cung cấp sẵn mẫu lệnh `/model-strategy`, `/swarm`, `/boost`, `/goal`.
+- **Rules, Skills & Hooks Antigravity:** Quét toàn bộ cấu hình global và workspace, ước lượng số token cố định (`always_on`) bị nạp mỗi phiên, hỗ trợ tạo nhanh rule `model-strategy.md` và bật/tắt **1-click Hook Gate** (`PreInvocation` / `PreToolUse`) cũng như xuất snippet hook cho Claude Code (`UserPromptSubmit`).
+- **Bộ lọc Tiền gửi (`Preflight Filter`) & Preflight Sandbox:** Tự động phát hiện và chặn/che (redact) trước khi gửi lên server các loại bí mật (Anthropic/OpenAI/Google API Key, GitHub Token, AWS Key, Private Key PEM, Database URI, JWT), prompt injection hoặc mẫu câu vi phạm chính sách (có chế độ tự siết chặt `Auto-Strict` khi gọi model Anthropic/Claude). Hỗ trợ thêm danh sách chặn/cảnh báo/allowlist tùy chỉnh và xem **Nhật ký Chặn** an toàn (chỉ lưu đoạn đã che bí mật).
+- **Hiệu suất theo Tầng Model:** Bảng thống kê tỉ lệ Cache Hit, số lần rớt cache, Fresh Input và tốc độ trung bình (`tok/s`) theo từng model đã dùng.
 
 ---
 

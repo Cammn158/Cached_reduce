@@ -4,10 +4,11 @@ import argparse
 import asyncio
 import json
 import sys
+import traceback
 import urllib.request
 import webbrowser
 
-from .config import DEFAULT_PORT
+from .config import DEFAULT_PORT, project_root_dir
 from .server import run_forever
 
 
@@ -29,6 +30,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--no-tray", action="store_true")
     parser.add_argument("--force-new", action="store_true")
     parser.add_argument("--reuse-only", action="store_true")
     args = parser.parse_args()
@@ -44,15 +46,29 @@ def main() -> None:
 
     if already_running:
         url = f"http://{probe_host}:{args.port}"
-        print(f"[KV Cache HUD] Already running at {url} — opening browser.")
+        if sys.stdout is not None:
+            print(f"[KV Cache HUD] Already running at {url} — opening browser.")
         if not args.no_browser:
             webbrowser.open(url)
         return
 
     try:
-        asyncio.run(run_forever(host=args.host, port=args.port, open_browser=not args.no_browser))
+        asyncio.run(
+            run_forever(
+                host=args.host,
+                port=args.port,
+                open_browser=not args.no_browser,
+                enable_tray=not args.no_tray,
+            )
+        )
     except KeyboardInterrupt:
         pass
+    except Exception:
+        if sys.stderr is not None:
+            raise
+        log_path = project_root_dir() / "hud_launcher.log"
+        log_path.write_text(traceback.format_exc(), encoding="utf-8")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

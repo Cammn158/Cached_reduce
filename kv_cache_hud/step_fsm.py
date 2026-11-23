@@ -108,24 +108,46 @@ class StepLifecycleFSM:
     def __init__(self, ttl_seconds: float = 300.0, slow_tpu_seconds: float = 90.0) -> None:
         self.ttl_seconds = ttl_seconds
         self.slow_tpu_seconds = slow_tpu_seconds
+        self.states: Dict[str, ActivePhaseState] = {}
         self.state = ActivePhaseState()
 
-    def _reset_for_session(self, ledger: SessionLedger, now: float) -> None:
-        self.state = ActivePhaseState(session_id=ledger.session_id)
+    def _init_state_for_session(self, ledger: SessionLedger, now: float) -> ActivePhaseState:
+        st = ActivePhaseState(session_id=ledger.session_id)
         if ledger.pending_hint == "TOOL_LOCAL":
-            self.state.phase = PHASE_TOOL
-            self.state.phase_started_ts = ledger.pending_hint_ts or now
-            self.state.cycle_started_ts = self.state.phase_started_ts
-            self.state.active_tools = list(ledger.pending_tools)
+            st.phase = PHASE_TOOL
+            st.phase_started_ts = ledger.pending_hint_ts or now
+            st.cycle_started_ts = st.phase_started_ts
+            st.active_tools = list(ledger.pending_tools)
         elif ledger.pending_hint == "WAITING_TPU" and (
             ledger.not_fully_idle or ledger.db_status == "CASCADE_RUN_STATUS_RUNNING"
         ):
-            self.state.phase = PHASE_UPLOAD_TTFB
-            self.state.phase_started_ts = ledger.pending_hint_ts or now
-            self.state.cycle_started_ts = self.state.phase_started_ts
+            st.phase = PHASE_UPLOAD_TTFB
+            st.phase_started_ts = ledger.pending_hint_ts or now
+            st.cycle_started_ts = st.phase_started_ts
         else:
-            self.state.phase = PHASE_IDLE
-            self.state.phase_started_ts = now
+            st.phase = PHASE_IDLE
+            st.phase_started_ts = now
+        self.states[ledger.session_id] = st
+        return st
+
+    def _empty_output(self, net_snap: Dict[str, object]) -> Dict[str, object]:
+        return {
+            "phase": PHASE_IDLE,
+            "phase_elapsed_s": 0.0,
+            "tool_elapsed_s": 0.0,
+            "ttfb_elapsed_s": 0.0,
+            "thinking_elapsed_s": 0.0,
+            "total_tpu_wait_s": 0.0,
+            "ack_confirmed": False,
+            "is_slow_tpu": False,
+            "ttl_remaining_s": 0.0,
+            "ttl_temp": "EVAPORATED",
+            "active_tools": [],
+            "upload_bytes": 0,
+            "stream_bytes": 0,
+            "endpoint_ip": str(net_snap.get("active_remote_ip", "")),
+            "dispatch_active": False,
+        }
 
     def update(
         self,
@@ -136,28 +158,12 @@ class StepLifecycleFSM:
         proc_info: Dict[str, object],
     ) -> Dict[str, object]:
         if ledger is None:
-            return {
-                "phase": PHASE_IDLE,
-                "phase_elapsed_s": 0.0,
-                "tool_elapsed_s": 0.0,
-                "ttfb_elapsed_s": 0.0,
-                "thinking_elapsed_s": 0.0,
-                "total_tpu_wait_s": 0.0,
-                "ack_confirmed": False,
-                "is_slow_tpu": False,
-                "ttl_remaining_s": 0.0,
-                "ttl_temp": "EVAPORATED",
-                "active_tools": [],
-                "upload_bytes": 0,
-                "stream_bytes": 0,
-                "endpoint_ip": str(net_snap.get("active_remote_ip", "")),
-                "dispatch_active": False,
-            }
+            return self._empty_output(net_snap)
 
-        if self.state.session_id != ledger.session_id:
-            self._reset_for_session(ledger, now)
-
-        st = self.state
+        st = self.states.get(ledger.session_id)
+        if st is None:
+            st = self._init_state_for_session(ledger, now)
+        self.state = st
         delta_out = int(net_snap.get("delta_out_bytes", 0))
         delta_in = int(net_snap.get("delta_in_bytes", 0))
         delta_acked = int(net_snap.get("delta_acked_bytes", 0))
@@ -333,3 +339,43 @@ class StepLifecycleFSM:
             "endpoint_ip": st.last_endpoint_ip,
             "dispatch_active": now < st.dispatch_flash_until,
         }
+
+    def update_all(
+        self,
+        now: float,
+        sessions: Dict[str, SessionLedger],
+        updated_steps: Dict[str, List[StepRecord]],
+        net_snap: Dict[str, object],
+        proc_info: Dict[str, object],
+        active_sid: str,
+    ) -> Dict[str, Dict[str, object]]:
+        for stale_sid in list(self.states.keys()):
+            if stale_sid not in sessions:
+                self.states.pop(stale_sid, None)
+
+        zero_net: Dict[str, object] = {
+            "delta_out_bytes": 0,
+            "delta_in_bytes": 0,
+            "delta_acked_bytes": 0,
+            "estats_enabled": bool(net_snap.get("estats_enabled", False)),
+            "ack_pending": False,
+            "active_remote_ip": str(net_snap.get("active_remote_ip", "")),
+            "endpoint_switched": False,
+        }
+        empty_proc: Dict[str, object] = {"active_tool_procs": []}
+
+        results: Dict[str, Dict[str, object]] = {}
+        for sid, ledger in sessions.items():
+            new_steps = updated_steps.get(sid, [])
+            is_running = ledger.not_fully_idle or ledger.db_status == "CASCADE_RUN_STATUS_RUNNING"
+            if sid == active_sid:
+                s_net, s_proc = net_snap, proc_info
+            elif is_running:
+                s_net, s_proc = net_snap, empty_proc
+            else:
+                s_net, s_proc = zero_net, empty_proc
+            results[sid] = self.update(now, ledger, new_steps, s_net, s_proc)
+
+        if active_sid and active_sid in self.states:
+            self.state = self.states[active_sid]
+        return results

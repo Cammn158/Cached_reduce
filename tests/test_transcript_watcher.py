@@ -8,6 +8,7 @@ from kv_cache_hud.config import default_antigravity_dir
 from kv_cache_hud.transcript_watcher import (
     TranscriptWatcher,
     parse_iso_timestamp,
+    parse_workspace_uri,
     simplify_model_name,
 )
 
@@ -141,6 +142,73 @@ class TestTranscriptWatcher(unittest.TestCase):
                 self.assertEqual(step7.input_tokens, 27538)
                 self.assertEqual(step7.cache_read_tokens, 0)
                 self.assertEqual(step7.output_tokens, 2589)
+
+    def test_workspace_parse_subagent_checklist_and_safe_delete(self) -> None:
+        ws_path, proj = parse_workspace_uri('["file:///d%3A/01_Workspace/Personal_Dev/Tool_bayba"]')
+        self.assertEqual(ws_path, "d:/01_Workspace/Personal_Dev/Tool_bayba")
+        self.assertEqual(proj, "Tool_bayba")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agy = Path(tmp)
+            parent_id = "sess-parent"
+            child_id = "sess-child"
+            running_id = "sess-running"
+
+            for sid in (parent_id, child_id, running_id):
+                tpath = agy / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+                tpath.parent.mkdir(parents=True, exist_ok=True)
+                _write_jsonl(
+                    tpath,
+                    [
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "created_at": "2026-11-19T04:00:00Z",
+                            "input_tokens": 5000,
+                            "cache_read_tokens": 1000,
+                            "output_tokens": 200,
+                            "tool_calls": [{"name": "edit_file", "args": {"Path": "d:/demo/app.py"}}],
+                        }
+                    ],
+                )
+
+            # Create checklist markdown artifact inside parent brain dir
+            (agy / "brain" / parent_id / "task.md").write_text(
+                "- [x] Step 1\n- [x] Step 2\n- [ ] Step 3\n",
+                encoding="utf-8",
+            )
+
+            watcher = TranscriptWatcher(agy)
+            watcher.poll(time.time(), force_db=True)
+            watcher.sessions[child_id].parent_session_id = parent_id
+            watcher.sessions[running_id].db_status = "CASCADE_RUN_STATUS_RUNNING"
+
+            self.assertEqual(watcher.get_descendant_ids(parent_id), [child_id])
+            self.assertEqual(watcher.sessions[parent_id].checklist_done, 2)
+            self.assertEqual(watcher.sessions[parent_id].checklist_total, 3)
+            self.assertEqual(watcher.sessions[parent_id].recent_actions[-1]["verb"], "Sửa")
+
+            # Hide must skip running session and hide idle parent
+            res_hide = watcher.hide_sessions([parent_id, running_id])
+            self.assertEqual(res_hide["deleted_ids"], [parent_id])
+            self.assertEqual(res_hide["skipped_running"], [running_id])
+            self.assertNotIn(parent_id, watcher.sessions)
+            self.assertIn(running_id, watcher.sessions)
+
+            # Restore brings hidden parent back on next poll
+            restored = watcher.restore_hidden_sessions()
+            self.assertEqual(restored, [parent_id])
+            watcher.poll(time.time(), force_db=True)
+            self.assertIn(parent_id, watcher.sessions)
+
+            # Purge disk deletes idle folder safely and refuses running session
+            res_purge = watcher.purge_sessions_disk([child_id, running_id, "../escape"])
+            self.assertEqual(res_purge["deleted_ids"], [child_id])
+            self.assertEqual(res_purge["skipped_running"], [running_id])
+            self.assertEqual(len(res_purge["errors"]), 1)
+            self.assertFalse((agy / "brain" / child_id).exists())
+            self.assertTrue((agy / "brain" / running_id).exists())
 
 
 if __name__ == "__main__":

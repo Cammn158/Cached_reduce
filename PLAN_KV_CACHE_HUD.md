@@ -12,12 +12,12 @@
 
 ### 1.1. Thông số Môi trường Đã Xác minh Trên Máy
 
-> [!info]+ Kết quả Khảo sát Thực địa (`d:\01_Workspace\Personal_Dev\esp_nghich`)
+> [!info]+ Kết quả Khảo sát Thực địa (Môi trường Windows + WSL2)
 > - **Hệ điều hành & Môi trường chạy:** Windows Host kết hợp `WSL2` (`Ubuntu-22.04`, `docker-desktop`).
 > - **Runtime khả dụng sẵn:** `Python 3.12.10` và `Node.js v24.18.0` (`go` và `cargo` hiện chưa cài đặt trên máy).
-> - **Tiến trình lõi giữ kết nối tới Google Server:** `language_server.exe` (`C:\Users\Cam\AppData\Local\Programs\antigravity\resources\bin\language_server.exe`).
+> - **Tiến trình lõi giữ kết nối tới Google Server:** `language_server.exe` (`%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe`).
 > - **Kết nối TCP/TLS 1.3 đang mở tới Google Edge (cổng `443`):** Thực tế ghi nhận các socket `Established` từ địa chỉ local tới nhiều IP Google Edge khác nhau đồng thời: `172.217.113.4:443`, `172.217.115.4:443`, `172.217.119.4:443` (cùng các dải thuộc hạ tầng Google như `142.250.0.0/15`, `172.253.0.0/16`).
-> - **Kho dữ liệu Phiên & Nhật ký Token chuẩn:** `C:\Users\Cam\.gemini\antigravity\brain\<conversation-id>\.system_generated\logs\transcript.jsonl` và thư mục `conversations\`, `annotations\`.
+> - **Kho dữ liệu Phiên & Nhật ký Token chuẩn:** `%USERPROFILE%\.gemini\antigravity\brain\<conversation-id>\.system_generated\logs\transcript.jsonl` và thư mục `conversations\`, `annotations\`.
 
 ### 1.2. Nguồn Số liệu Token Chuẩn Xác 100% (`Ground-Truth Ledger`)
 
@@ -221,7 +221,7 @@ Chi tiết nội dung của **4 Tab chức năng**:
    - Danh sách toàn bộ các bước `#1 -> #N` hỗ trợ lọc nhanh theo: `Tất cả`, `Chỉ Cây vàng (Cache MISS)`, `Chỉ bước Bloat (>15k tok)`, `Suy luận lâu (>90s)`.
    - Mỗi dòng hiển thị đủ: thời gian từng pha (`Tool Local`, `Upload/TTFB`, `Thinking`, `Output`), loại Tool đã gọi (`run_command`, `edit_file`, `read_file`...), số lượng chính xác `Fresh Input`, `Cache Read`, `Output`, tốc độ `tok/s` và nhãn nguyên nhân rớt cache.
 4. **Tab 4 — `Đa phiên & Cắt lỗ Quota`:**
-   - Bảng tổng hợp các phiên trong `C:\Users\Cam\.gemini\antigravity\brain\` theo ngày: tổng `Fresh Input` đã tiêu tốn, tổng `Cache Read` tiết kiệm được, số lần rớt cache của từng phiên.
+   - Bảng tổng hợp các phiên trong `%USERPROFILE%\.gemini\antigravity\brain\` theo ngày: tổng `Fresh Input` đã tiêu tốn, tổng `Cache Read` tiết kiệm được, số lần rớt cache của từng phiên.
    - Thống kê tỷ trọng nguyên nhân gây rớt cache (`TTL_TIMEOUT` vs `MODEL_CHANGE` vs `SOCKET_ENDPOINT_SWITCH`).
    - Trình tạo **Smart Handoff Prompt** cho phép chọn bất kỳ phiên nào đã nguội để xuất nhanh bản tóm tắt sang clipboard.
 
@@ -231,10 +231,10 @@ Chi tiết nội dung của **4 Tab chức năng**:
 
 ### 6.1. Cấu trúc Thư mục Dự án Độc lập
 
-Toàn bộ mã nguồn được đặt gọn trong `d:\01_Workspace\Personal_Dev\esp_nghich\kv_cache_hud\` (tách biệt hoàn toàn với `pro_1`). Sử dụng `Python 3.12` (chạy trên thư viện chuẩn + `aiohttp` hoặc module `asyncio` + WebSocket thuần nhẹ để không phụ thuộc build tool phức tạp) và Frontend `Vanilla HTML5 / CSS3 / ES6 Modules`:
+Toàn bộ mã nguồn được đặt gọn trong thư mục `kv_cache_hud\`. Sử dụng `Python 3.12` (chạy trên thư viện chuẩn + `aiohttp` hoặc module `asyncio` + WebSocket thuần nhẹ để không phụ thuộc build tool phức tạp) và Frontend `Vanilla HTML5 / CSS3 / ES6 Modules`:
 
 ```text
-d:\01_Workspace\Personal_Dev\esp_nghich\kv_cache_hud\
+kv_cache_hud\
 ├── PLAN_KV_CACHE_HUD.md
 ├── run_hud.bat
 ├── requirements.txt

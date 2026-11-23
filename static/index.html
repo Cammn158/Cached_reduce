@@ -4,122 +4,116 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Cache &amp; Latency HUD</title>
+  <link rel="icon" type="image/x-icon" href="/static/hud_icon.ico" />
+  <link rel="icon" type="image/png" href="/static/hud_logo.png" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <div class="hud-shell">
-    <!-- Header -->
     <header class="hud-header">
       <div class="header-left">
+        <img class="brand-logo" src="/static/hud_logo.png" alt="" width="22" height="22" />
         <span class="brand-title">Cache &amp; Latency HUD</span>
-        <span id="liveBadge" class="badge badge-live">LIVE</span>
-        <span id="modeBadge" class="badge badge-mode">STANDARD USER</span>
-        <span id="ramBadge" class="badge badge-muted">RAM: -- MB</span>
-        <span id="savedBadge" class="badge badge-saved">Tiết kiệm: +0 tok</span>
+        <span class="meta-sep"></span>
+        <span id="liveBadge" class="status-tag status-live">LIVE</span>
+        <span id="modeBadge" class="meta-item">USER</span>
+        <span id="ramBadge" class="meta-item">RAM -- MB</span>
+        <span id="savedBadge" class="meta-item text-green">Tiết kiệm +0</span>
       </div>
       <div class="header-actions">
-        <button id="btnExportJson" class="btn btn-secondary" type="button">Xuất JSON</button>
-        <button id="btnCopyHandoff" class="btn btn-secondary" type="button">Copy Handoff</button>
-        <button id="btnTestAlert" class="btn btn-secondary" type="button">Test Chuông</button>
-        <button id="btnToggleSound" class="btn btn-secondary" type="button">Chuông: Bật</button>
+        <button id="btnCopyHandoff" class="btn btn-ghost" type="button">Copy Handoff</button>
+        <button id="btnExportJson" class="btn btn-ghost" type="button">Xuất JSON</button>
+        <button id="btnToggleSound" class="btn btn-ghost" type="button">Chuông: Bật</button>
+        <button id="btnTestAlert" class="btn btn-ghost" type="button">Test chuông</button>
+        <button id="btnShutdownHud" class="btn btn-danger-ghost" type="button" title="Tắt tiến trình HUD chạy nền và gỡ icon khay hệ thống">Tắt HUD</button>
       </div>
     </header>
 
-    <!-- Dynamic Step Progress & Alert Banner -->
-    <section id="phaseBanner" class="phase-banner">
-      <div class="phase-banner-top">
-        <div class="phase-status-text">
-          <span id="phaseDot" class="status-dot"></span>
-          <strong id="phaseTitle">Đang chờ dữ liệu...</strong>
-          <span id="phaseSub" class="phase-sub"></span>
-        </div>
-        <div class="phase-timer-box">
-          <span id="phaseNetHint" class="net-hint"></span>
-          <span id="phaseTimer" class="phase-timer">0.0s</span>
-        </div>
+    <!-- Compact Live Status Strip -->
+    <section id="phaseBanner" class="live-strip">
+      <div class="live-strip-main">
+        <span id="phaseDot" class="status-dot"></span>
+        <strong id="phaseTitle">Đang chờ dữ liệu...</strong>
+        <span id="phaseSub" class="live-sub"></span>
       </div>
-      <div class="pipeline-steps">
-        <div class="pipe-step" data-phase="TOOL_LOCAL">
-          <span class="pipe-idx">1</span>
-          <span class="pipe-label">Tool Local</span>
-          <span id="pipeToolTime" class="pipe-time">--</span>
+      <div class="live-strip-right">
+        <div class="mini-phases">
+          <span class="pipe-step" data-phase="TOOL_LOCAL">Tool <em id="pipeToolTime">--</em></span>
+          <span class="pipe-step" data-phase="UPLOAD_WAIT_TTFB">TTFB <em id="pipeTtfbTime">--</em></span>
+          <span class="pipe-step" data-phase="TPU_THINKING_STREAM">Trả lời <em id="pipeThinkTime">--</em></span>
+          <span class="pipe-step" data-phase="DISPATCH_COMMIT">Out <em id="pipeOutInfo">--</em></span>
         </div>
-        <div class="pipe-arrow">&#8594;</div>
-        <div class="pipe-step" data-phase="UPLOAD_WAIT_TTFB">
-          <span class="pipe-idx">2</span>
-          <span class="pipe-label">Gửi &amp; ACK / TTFB</span>
-          <span id="pipeTtfbTime" class="pipe-time">--</span>
-        </div>
-        <div class="pipe-arrow">&#8594;</div>
-        <div class="pipe-step" data-phase="TPU_THINKING_STREAM">
-          <span class="pipe-idx">3</span>
-          <span class="pipe-label">TPU Thinking Stream</span>
-          <span id="pipeThinkTime" class="pipe-time">--</span>
-        </div>
-        <div class="pipe-arrow">&#8594;</div>
-        <div class="pipe-step" data-phase="DISPATCH_COMMIT">
-          <span class="pipe-idx">4</span>
-          <span class="pipe-label">Đầu ra &amp; Chốt sổ</span>
-          <span id="pipeOutInfo" class="pipe-time">--</span>
-        </div>
+        <span id="phaseNetHint" class="meta-item"></span>
+        <span id="phaseTimer" class="phase-timer">0.0s</span>
       </div>
     </section>
 
-    <!-- Environment & Session Selector -->
-    <section class="control-bar">
-      <div class="env-group">
-        <button id="btnEnvWin" class="env-pill active" type="button">Windows Host</button>
-        <button id="btnEnvWsl" class="env-pill" type="button">WSL2: <span id="wslDistroLabel">Ubuntu-22.04</span></button>
-        <span id="guardBadge" class="badge badge-standby">Guard: STANDBY</span>
+    <!-- Parallel Active Sessions Dock -->
+    <section class="dock-section">
+      <div class="dock-head">
+        <span class="section-label">Phiên đang hoạt động song song</span>
+        <span id="dockSummaryText" class="text-muted">0 phiên</span>
       </div>
-      <div class="session-group">
-        <button id="btnAutoFollow" class="btn btn-chip active" type="button" title="Tự bám theo phiên mới nhất đang chạy">Tự bám Tab</button>
-        <select id="sessionSelect" class="session-select"></select>
-        <button id="btnPinSession" class="btn btn-secondary" type="button">Ghim</button>
-        <button id="btnRenameSession" class="btn btn-secondary" type="button">Đổi tên</button>
+      <div id="parallelDock" class="parallel-dock"></div>
+    </section>
+
+    <!-- Scope & Session Control Bar -->
+    <section class="control-bar">
+      <div class="scope-group">
+        <div class="segmented" role="group" aria-label="Phạm vi thống kê">
+          <button id="btnScopeParallel" class="seg-btn active" data-scope="parallel" type="button">Đa phiên</button>
+          <button id="btnScopeWorkspace" class="seg-btn" data-scope="workspace" type="button">Theo dự án</button>
+          <button id="btnScopeSession" class="seg-btn" data-scope="session" type="button">Đơn phiên</button>
+        </div>
+
+        <div id="parallelWindowGroup" class="sub-controls">
+          <button class="chip-btn active" data-window="active" type="button">Đang mở (2h)</button>
+          <button class="chip-btn" data-window="today" type="button">Hôm nay</button>
+          <button class="chip-btn" data-window="all" type="button">Tất cả</button>
+        </div>
+
+        <div id="workspaceSelectGroup" class="sub-controls hidden">
+          <select id="workspaceSelect" class="field-select"></select>
+        </div>
+
+        <div id="sessionSelectGroup" class="sub-controls hidden">
+          <button id="btnAutoFollow" class="chip-btn active" type="button" title="Tự bám theo phiên mới nhất đang chạy">Tự bám</button>
+          <select id="sessionSelect" class="field-select session-select"></select>
+          <label class="inline-chk"><input id="chkIncludeSubagents" type="checkbox" checked /> Gộp subagent</label>
+          <button id="btnPinSession" class="btn btn-ghost" type="button">Ghim</button>
+          <button id="btnRenameSession" class="btn btn-ghost" type="button">Đổi tên</button>
+          <button id="btnDeleteCurrent" class="btn btn-ghost text-red" type="button">Xóa</button>
+        </div>
+      </div>
+
+      <div class="env-group">
+        <span id="guardBadge" class="meta-item">Guard: chờ</span>
+        <div class="segmented">
+          <button id="btnEnvWin" class="seg-btn active" type="button">Windows</button>
+          <button id="btnEnvWsl" class="seg-btn" type="button">WSL2: <span id="wslDistroLabel">Ubuntu-22.04</span></button>
+        </div>
       </div>
     </section>
 
     <!-- Navigation Tabs -->
     <nav class="tab-nav">
       <button class="tab-btn active" data-tab="overview" type="button">Tổng quan</button>
-      <button class="tab-btn" data-tab="network" type="button">Độ trễ &amp; Monitor</button>
+      <button class="tab-btn" data-tab="projects" type="button">Dự án &amp; Tiến độ</button>
       <button class="tab-btn" data-tab="steps" type="button">Từng bước</button>
-      <button class="tab-btn" data-tab="multisession" type="button">Đa phiên &amp; Cắt lỗ</button>
+      <button class="tab-btn" data-tab="network" type="button">Mạng &amp; Cảnh báo</button>
+      <button class="tab-btn" data-tab="agent" type="button">Điều phối &amp; Bảo vệ</button>
     </nav>
 
     <!-- TAB 1: OVERVIEW -->
     <main id="tab-overview" class="tab-panel active">
-      <article class="card savings-card">
-        <div class="card-head">
-          <span class="card-title">Hiệu Quả Tiết Kiệm Token Khi Mở Tool</span>
-          <div class="chart-controls">
-            <span id="savingsSincePill" class="pill">Từ lúc mở: --:--:--</span>
-            <button id="btnResetSavings" class="btn btn-secondary" type="button">Đặt lại</button>
+      <div class="kpi-grid">
+        <!-- Card 1: Cache Read vs Fresh Input + Savings -->
+        <article class="panel">
+          <div class="panel-head">
+            <span id="ratioCardTitle" class="panel-title">Cache Read / Fresh Input</span>
+            <span id="modelPill" class="meta-mono">--</span>
           </div>
-        </div>
-        <div class="card-metric-row">
-          <div id="runSavedBig" class="savings-big text-green">+0</div>
-          <div class="meta-right">
-            <div>Lũy kế nhiều lần mở: <strong id="lifetimeSavedText" class="text-green">0</strong></div>
-            <div>Bước LLM khi đang mở HUD: <strong id="liveStepsSinceOpen">0 bước</strong></div>
-          </div>
-        </div>
-        <div class="card-foot">
-          <span class="text-green">Cache Read giữ ấm live: <strong id="savedLiveCache">0</strong></span>
-          <span class="text-cyan">Cứu qua Chuông TTL: <strong id="savedGuardRescue">0</strong></span>
-          <span class="text-yellow">Cắt lỗ Handoff: <strong id="savedHandoffCut">0</strong></span>
-        </div>
-      </article>
-
-      <div class="top-cards-grid">
-        <!-- Card 1: Cache Read vs Fresh Input -->
-        <article class="card">
-          <div class="card-head">
-            <span class="card-title">% Cache Read vs % Fresh Input</span>
-            <span id="modelPill" class="pill">--</span>
-          </div>
-          <div class="card-metric-row">
+          <div class="metric-row">
             <div class="big-ratio">
               <span id="cachePctBig" class="text-green">0.0%</span>
               <span class="slash">/</span>
@@ -127,101 +121,81 @@
             </div>
             <div class="meta-right">
               <div>Bước cuối: <strong id="lastStepRatio">-- / --</strong></div>
-              <div>Số bước LLM: <strong id="llmStepsCount">0</strong></div>
+              <div>Tổng bước: <strong id="llmStepsCount">0</strong> · <span id="scopeCountMeta">1 phiên</span></div>
             </div>
           </div>
           <div class="progress-track">
             <div id="cacheRatioBar" class="progress-fill-green" style="width: 0%"></div>
           </div>
-          <div class="card-foot">
-            <span class="text-green">Cache: <strong id="totalCacheTok">0</strong></span>
-            <span class="text-muted">Output: <strong id="totalOutTok">0</strong></span>
-            <span class="text-red">Fresh: <strong id="totalFreshTok">0</strong></span>
+          <div class="metric-foot">
+            <span>Cache <strong id="totalCacheTok" class="text-green">0</strong></span>
+            <span>Fresh <strong id="totalFreshTok" class="text-red">0</strong></span>
+            <span>Output <strong id="totalOutTok">0</strong></span>
+          </div>
+          <div class="savings-inline">
+            <span>Tiết kiệm phiên mở tool: <strong id="runSavedBig" class="text-green">+0</strong> <span class="text-muted">(Lũy kế <span id="lifetimeSavedText">0</span> · Live <span id="savedLiveCache">0</span> · Cứu TTL <span id="savedGuardRescue">0</span> · Handoff <span id="savedHandoffCut">0</span>)</span></span>
+            <div class="savings-inline-actions">
+              <span id="savingsSincePill" class="text-muted">--:--:--</span>
+              <button id="btnResetSavings" class="btn-link" type="button">Đặt lại</button>
+            </div>
           </div>
         </article>
 
-        <!-- Card 2: Cache TTL 5m -->
-        <article class="card">
-          <div class="card-head">
-            <span class="card-title">Tuổi thọ Cache (TTL 5p)</span>
-            <span id="ttlTempBadge" class="pill pill-warm">Đang nguội</span>
+        <!-- Card 2: Cache TTL & Risk -->
+        <article class="panel">
+          <div class="panel-head">
+            <span id="ttlCardTitle" class="panel-title">Tuổi thọ Cache (TTL 5p)</span>
+            <span id="ttlTempBadge" class="meta-mono">Đang nguội</span>
           </div>
-          <div class="card-metric-row">
+          <div class="metric-row">
             <div id="ttlClock" class="big-clock text-yellow">00:00</div>
             <div class="meta-right">
-              <div>Ngữ cảnh: <strong id="curContextTok">0</strong></div>
+              <div>Ngữ cảnh giữ ấm: <strong id="curContextTok">0</strong></div>
               <div>Rớt Cache: <strong id="missCountText" class="text-yellow">0 lần</strong></div>
             </div>
           </div>
           <div class="progress-track">
             <div id="ttlBar" class="progress-fill-yellow" style="width: 0%"></div>
           </div>
-          <div class="card-foot">
-            <span id="ttlFootNote" class="text-muted">Bộ nhớ đệm giữ tối đa 5 phút trên TPU HBM</span>
+          <div class="metric-foot">
+            <span id="ttlFootNote" class="text-muted">Bộ nhớ đệm giữ tối đa 5 phút trên TPU</span>
             <span id="lastMissReasonBadge" class="text-yellow"></span>
+          </div>
+          <div id="ttlUrgentRow" class="urgent-row hidden">
+            <span id="ttlUrgentLabel" class="text-muted"></span>
+            <div class="urgent-actions">
+              <button id="btnJumpUrgent" class="btn-link" type="button">Mở phiên</button>
+              <button id="btnHandoffUrgent" class="btn-link text-yellow" type="button">Copy Handoff</button>
+            </div>
           </div>
         </article>
       </div>
 
-      <!-- Card 3: Latency Breakdown -->
-      <article class="card">
-        <div class="card-head">
-          <span class="card-title">Hồ sơ Độ trễ Agent (Latency Breakdown)</span>
-          <span id="tokPerSecBadge" class="pill">0.0 tok/s</span>
+      <!-- Current Work Progress Strip -->
+      <article class="panel progress-panel">
+        <div class="panel-head">
+          <span class="panel-title">Tiến độ công việc hiện tại</span>
+          <span id="workProgressMeta" class="meta-mono">--</span>
         </div>
-        <div class="latency-grid">
-          <div class="stat-box">
-            <div class="stat-label">Bước cuối</div>
-            <div id="latLast" class="stat-val">0.0s</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-label">Trung vị (P50)</div>
-            <div id="latP50" class="stat-val">0.0s</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-label">Đỉnh P95</div>
-            <div id="latP95" class="stat-val">0.0s</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-label">TTFB TB</div>
-            <div id="latAvgTtfb" class="stat-val">0.0s</div>
-          </div>
-        </div>
-        <div class="breakdown-header">
-          <span>Phân rã bước gần nhất:</span>
-          <strong id="breakdownTotal">0.0s</strong>
-        </div>
-        <div class="stacked-bar">
-          <div id="segTtfb" class="seg-ttfb" style="width: 0%" title="TTFB / Prefill"></div>
-          <div id="segGen" class="seg-gen" style="width: 0%" title="Suy luận / Gen"></div>
-          <div id="segMon" class="seg-mon" style="width: 0%" title="Monitor"></div>
-          <div id="segTool" class="seg-tool" style="width: 0%" title="Tool Local"></div>
-        </div>
-        <div class="legend-row">
-          <span><i class="dot dot-ttfb"></i>TTFB/Prefill</span>
-          <span><i class="dot dot-gen"></i>Suy luận/Gen</span>
-          <span><i class="dot dot-mon"></i>Monitor</span>
-          <span><i class="dot dot-tool"></i>Tool Local</span>
-          <span id="hitVsMissCompare" class="compare-text">Khi Cache HIT: -- | Khi Cache MISS: --</span>
-        </div>
+        <div id="workProgressBody" class="work-progress-grid"></div>
       </article>
 
-      <!-- Card 4: Last 40 Steps Chart -->
-      <article class="card">
-        <div class="card-head">
-          <span class="card-title">40 bước gần nhất: % Cache Read vs % Fresh Input</span>
+      <!-- 40 Steps Chart -->
+      <article class="panel">
+        <div class="panel-head">
+          <span class="panel-title">40 bước gần nhất</span>
           <div class="chart-controls">
-            <span id="chartWindowSpan" class="pill">--</span>
-            <button id="btnChartMode" class="btn btn-chip" type="button">Chế độ: Token</button>
+            <span id="chartWindowSpan" class="meta-mono">--</span>
+            <button id="btnChartMode" class="chip-btn" type="button">Hiển thị: Token</button>
           </div>
         </div>
         <div class="chart-subhead">
           <span id="chartTotalPrompt">Tổng 40 bước: 0</span>
           <span>
-            <span class="text-green">Cache Read: <strong id="chartCacheSum">0</strong></span>
-            &nbsp;|&nbsp;
-            <span class="text-red">Fresh Input: <strong id="chartFreshSum">0</strong></span>
-            &nbsp;|&nbsp;
+            <span class="text-green">Cache <strong id="chartCacheSum">0</strong></span>
+            &nbsp;·&nbsp;
+            <span class="text-red">Fresh <strong id="chartFreshSum">0</strong></span>
+            &nbsp;·&nbsp;
             <span class="text-yellow">Cột vàng = Rớt Cache</span>
           </span>
         </div>
@@ -231,130 +205,340 @@
         </div>
         <div id="latestStepSummary" class="latest-step-footer">Chưa có bước nào được ghi nhận.</div>
       </article>
+
+      <!-- Compact Latency Breakdown -->
+      <article class="panel">
+        <div class="panel-head">
+          <span class="panel-title">Độ trễ phản hồi</span>
+          <span id="tokPerSecBadge" class="meta-mono">0.0 tok/s</span>
+        </div>
+        <div class="latency-row">
+          <div class="stat-inline"><span>Bước cuối</span><strong id="latLast">0.0s</strong></div>
+          <div class="stat-inline"><span>P50</span><strong id="latP50">0.0s</strong></div>
+          <div class="stat-inline"><span>P95</span><strong id="latP95">0.0s</strong></div>
+          <div class="stat-inline"><span>TTFB TB</span><strong id="latAvgTtfb">0.0s</strong></div>
+          <div class="stat-inline stat-inline-wide"><span id="hitVsMissCompare">HIT -- · MISS --</span></div>
+        </div>
+        <div class="stacked-bar">
+          <div id="segTtfb" class="seg-ttfb" style="width: 0%" title="TTFB / Prefill"></div>
+          <div id="segGen" class="seg-gen" style="width: 0%" title="Sinh kết quả"></div>
+          <div id="segMon" class="seg-mon" style="width: 0%" title="Monitor"></div>
+          <div id="segTool" class="seg-tool" style="width: 0%" title="Tool Local"></div>
+        </div>
+        <div class="legend-row">
+          <span><i class="dot dot-ttfb"></i>TTFB</span>
+          <span><i class="dot dot-gen"></i>Sinh kết quả</span>
+          <span><i class="dot dot-mon"></i>Monitor</span>
+          <span><i class="dot dot-tool"></i>Tool Local</span>
+          <span class="meta-mono" id="breakdownTotal">0.0s</span>
+        </div>
+      </article>
     </main>
 
-    <!-- TAB 2: NETWORK & GUARD TUNER -->
-    <main id="tab-network" class="tab-panel">
-      <div class="top-cards-grid">
-        <!-- Switch 1: TCP Keep-Alive -->
-        <article class="card">
-          <div class="card-head">
-            <span class="card-title">Công tắc 1: Tối ưu Giữ Kết Nối Mạng OS (TCP Keep-Alive)</span>
-            <span id="kaStatusPill" class="pill">--</span>
-          </div>
-          <p class="card-desc">
-            Đọc trực tiếp từ Windows Registry (<code>HKLM\...\Tcpip\Parameters\KeepAliveTime</code>) và WSL2. Giảm ngưỡng thăm dò xuống <code>15s</code> giúp Modem Wi-Fi và WSL2 NAT không ngắt kết nối khi TPU đang suy nghĩ lâu (&gt;90s).
-          </p>
-          <div class="kv-list">
-            <div><span>Trạng thái Windows hiện tại:</span> <strong id="kaWinLabel">--</strong></div>
-            <div><span>Trạng thái WSL2:</span> <strong id="kaWslLabel">--</strong></div>
-            <div><span>Chẩn đoán đường truyền live:</span> <strong id="netDiagText">Bình thường</strong></div>
-          </div>
-          <div class="btn-row">
-            <button id="btnKaEnable" class="btn btn-primary" type="button">Bật Tối Ưu (15s)</button>
-            <button id="btnKaRestore" class="btn btn-secondary" type="button">Khôi Phục Mặc Định (2 giờ)</button>
-            <button id="btnKaRefresh" class="btn btn-secondary" type="button">Kiểm tra lại</button>
-          </div>
-          <div id="kaFeedback" class="feedback-box hidden"></div>
-        </article>
-
-        <!-- Switch 2: Auto-Guard Threshold -->
-        <article class="card">
-          <div class="card-head">
-            <span class="card-title">Công tắc 2: Bảo vệ Quota Tự động theo Ngưỡng Token</span>
-            <span id="guardPanelPill" class="pill">--</span>
-          </div>
-          <p class="card-desc">
-            Chỉ bật chuông và Windows Toast ở các mốc TTL <code>90s / 30s / 0s</code> khi ngữ cảnh vượt ngưỡng để tránh làm phiền ở phiên nhỏ.
-          </p>
-          <div class="form-row">
-            <label>Chế độ Guard:
-              <select id="selGuardMode">
-                <option value="auto">Tự động theo ngưỡng token (Auto)</option>
-                <option value="on">Luôn bật (ON)</option>
-                <option value="off">Tắt (OFF)</option>
-              </select>
-            </label>
-            <label>Ngưỡng kích hoạt (tokens):
-              <input id="inpGuardTokens" type="number" min="1000" step="5000" value="50000" />
-            </label>
-          </div>
-          <div class="form-row">
-            <label class="chk-label"><input id="chkSound" type="checkbox" checked /> Âm thanh Web Audio</label>
-            <label class="chk-label"><input id="chkToast" type="checkbox" checked /> Windows Toast Notification</label>
-          </div>
-          <div class="btn-row">
-            <button id="btnSaveGuard" class="btn btn-primary" type="button">Lưu Cấu Hình</button>
-            <button id="btnTestAlert2" class="btn btn-secondary" type="button">Test Chuông &amp; Thông Báo</button>
-          </div>
-        </article>
-      </div>
-
-      <!-- Realtime Net Chart -->
-      <article class="card">
-        <div class="card-head">
-          <span class="card-title">Lưu lượng Socket Real-time &amp; Độ trễ RTT</span>
-          <span id="netTelemetrySummary" class="pill">--</span>
+    <!-- TAB 2: PROJECTS, PROGRESS & CLEANUP -->
+    <main id="tab-projects" class="tab-panel">
+      <article class="panel">
+        <div class="panel-head">
+          <span class="panel-title">Dự án theo Workspace</span>
+          <span id="projectsCountLabel" class="meta-mono">0 dự án</span>
         </div>
-        <canvas id="netLiveCanvas" width="1000" height="160"></canvas>
+        <div id="projectsGrid" class="projects-grid"></div>
       </article>
 
-      <!-- Sockets & Local Processes -->
-      <div class="top-cards-grid">
-        <article class="card">
-          <div class="card-head">
-            <span class="card-title">Kết nối TCP :443 của language_server.exe</span>
-            <span id="socketCountPill" class="pill">0 socket</span>
+      <article class="panel">
+        <div class="panel-head">
+          <span class="panel-title">Danh sách phiên &amp; Dọn lịch sử cũ</span>
+          <div id="missReasonSummary" class="miss-summary-inline"></div>
+        </div>
+        <div class="cleanup-toolbar">
+          <div class="cleanup-left">
+            <input id="sessionSearchInput" class="field-input" type="search" placeholder="Tìm tên phiên, dự án, nội dung..." />
+            <div class="segmented">
+              <button class="seg-btn active" data-sfilter="all" type="button">Tất cả</button>
+              <button class="seg-btn" data-sfilter="live" type="button">Đang sống</button>
+              <button class="seg-btn" data-sfilter="idle" type="button">Đã nghỉ</button>
+            </div>
           </div>
-          <div id="socketsTableWrap" class="table-wrap"></div>
-        </article>
+          <div class="cleanup-right">
+            <span class="text-muted">Dọn nhanh:</span>
+            <button class="chip-btn" data-preset="older_24h" type="button">&gt; 24 giờ</button>
+            <button class="chip-btn" data-preset="older_7d" type="button">&gt; 7 ngày</button>
+            <button class="chip-btn" data-preset="tiny_lt3" type="button">&lt; 3 bước</button>
+            <button class="chip-btn" data-preset="all_idle" type="button">Tất cả đã nghỉ</button>
+            <button id="btnDeleteSelected" class="btn btn-danger hidden" type="button">Xóa đã chọn (0)</button>
+            <button id="btnRestoreHidden" class="btn btn-ghost hidden" type="button">Khôi phục đã ẩn (0)</button>
+          </div>
+        </div>
+        <div id="multiSessionTableWrap" class="table-wrap"></div>
+      </article>
 
-        <article class="card">
-          <div class="card-head">
-            <span class="card-title">Tiến trình Tool Local đang hoạt động</span>
-            <span id="procPidPill" class="pill">PID: --</span>
-          </div>
-          <div id="procsListWrap" class="table-wrap"></div>
-        </article>
-      </div>
+      <article class="panel">
+        <div class="panel-head">
+          <span class="panel-title">Chuyển ngữ cảnh (Handoff khi hết TTL)</span>
+          <button id="btnCopyHandoffBox" class="btn btn-primary" type="button">Copy tóm tắt</button>
+        </div>
+        <textarea id="handoffTextarea" class="handoff-textarea" readonly></textarea>
+      </article>
     </main>
 
     <!-- TAB 3: STEP INSPECTOR -->
     <main id="tab-steps" class="tab-panel">
-      <article class="card">
-        <div class="card-head">
-          <span class="card-title">Chi tiết Từng Bước LLM</span>
+      <article class="panel">
+        <div class="panel-head">
+          <span class="panel-title">Chi tiết từng bước LLM</span>
           <div class="filter-group">
-            <button class="btn btn-chip active" data-filter="all" type="button">Tất cả</button>
-            <button class="btn btn-chip" data-filter="miss" type="button">Chỉ Cây vàng</button>
-            <button class="btn btn-chip" data-filter="bloat" type="button">Bloat &gt;15k</button>
-            <button class="btn btn-chip" data-filter="slow" type="button">Chậm &gt;90s</button>
+            <button class="chip-btn active" data-filter="all" type="button">Tất cả</button>
+            <button class="chip-btn" data-filter="miss" type="button">Rớt Cache</button>
+            <button class="chip-btn" data-filter="bloat" type="button">Tăng &gt;15k</button>
+            <button class="chip-btn" data-filter="slow" type="button">Chậm &gt;90s</button>
           </div>
         </div>
         <div id="stepsTableWrap" class="table-wrap"></div>
       </article>
     </main>
 
-    <!-- TAB 4: MULTI-SESSION & HANDOFF -->
-    <main id="tab-multisession" class="tab-panel">
-      <div class="top-cards-grid">
-        <article class="card">
-          <div class="card-head">
-            <span class="card-title">Tổng hợp Đa phiên &amp; Nguyên nhân Rớt Cache</span>
+    <!-- TAB 4: NETWORK & ALERTS -->
+    <main id="tab-network" class="tab-panel">
+      <div class="kpi-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Giữ kết nối TCP (Keep-Alive)</span>
+            <span id="kaStatusPill" class="meta-mono">--</span>
           </div>
-          <div id="missReasonSummary" class="miss-summary-pills"></div>
-          <div id="multiSessionTableWrap" class="table-wrap"></div>
+          <p class="panel-desc">
+            Đọc từ Windows Registry (<code>Tcpip\Parameters\KeepAliveTime</code>) và WSL2. Giảm ngưỡng thăm dò xuống <code>15s</code> giúp router và NAT không ngắt socket khi model suy luận lâu (&gt;90s).
+          </p>
+          <div class="kv-list">
+            <div><span>Windows:</span> <strong id="kaWinLabel">--</strong></div>
+            <div><span>WSL2:</span> <strong id="kaWslLabel">--</strong></div>
+            <div><span>Chẩn đoán live:</span> <strong id="netDiagText">Ổn định</strong></div>
+          </div>
+          <div class="btn-row">
+            <button id="btnKaEnable" class="btn btn-primary" type="button">Bật 15s</button>
+            <button id="btnKaRestore" class="btn btn-ghost" type="button">Mặc định (2 giờ)</button>
+            <button id="btnKaRefresh" class="btn btn-ghost" type="button">Kiểm tra lại</button>
+          </div>
+          <div id="kaFeedback" class="feedback-box hidden"></div>
         </article>
 
-        <article class="card">
-          <div class="card-head">
-            <span class="card-title">Trình Tạo Smart Handoff Summary (Cắt lỗ khi TTL = 0)</span>
-            <button id="btnCopyHandoffBox" class="btn btn-primary" type="button">Copy Tóm tắt</button>
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Cảnh báo TTL đa phiên</span>
+            <span id="guardPanelPill" class="meta-mono">--</span>
           </div>
-          <textarea id="handoffTextarea" class="handoff-textarea" readonly></textarea>
+          <p class="panel-desc">
+            Tự canh mốc <code>90s / 30s / 0s</code> trên toàn bộ các phiên đang giữ Cache ấm vượt ngưỡng token.
+          </p>
+          <div class="form-row">
+            <label>Chế độ:
+              <select id="selGuardMode" class="field-select">
+                <option value="auto">Tự động theo ngưỡng</option>
+                <option value="on">Luôn bật</option>
+                <option value="off">Tắt</option>
+              </select>
+            </label>
+            <label>Ngưỡng (tokens):
+              <input id="inpGuardTokens" class="field-input field-num" type="number" min="1000" step="5000" value="50000" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkSound" type="checkbox" checked /> Âm thanh trình duyệt</label>
+            <label class="inline-chk"><input id="chkToast" type="checkbox" checked /> Thông báo Windows</label>
+          </div>
+          <div class="btn-row">
+            <button id="btnSaveGuard" class="btn btn-primary" type="button">Lưu cấu hình</button>
+            <button id="btnTestAlert2" class="btn btn-ghost" type="button">Test thông báo</button>
+          </div>
+        </article>
+      </div>
+
+      <article class="panel">
+        <div class="panel-head">
+          <span class="panel-title">Lưu lượng Socket &amp; RTT</span>
+          <span id="netTelemetrySummary" class="meta-mono">--</span>
+        </div>
+        <canvas id="netLiveCanvas" width="1000" height="160"></canvas>
+      </article>
+
+      <div class="kpi-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Kết nối TCP :443</span>
+            <span id="socketCountPill" class="meta-mono">0 socket</span>
+          </div>
+          <div id="socketsTableWrap" class="table-wrap"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Tiến trình Tool Local</span>
+            <span id="procPidPill" class="meta-mono">PID --</span>
+          </div>
+          <div id="procsListWrap" class="table-wrap"></div>
         </article>
       </div>
     </main>
+
+    <!-- TAB 5: AGENT TIER OPTIMIZER, RULES/SKILLS & PRE-INVOCATION FILTER -->
+    <main id="tab-agent" class="tab-panel">
+      <div class="kpi-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Cố vấn Tầng Model &amp; Quota (Antigravity)</span>
+            <span id="tierCurrentBadge" class="meta-mono">--</span>
+          </div>
+          <div id="tierHeadline" class="advisor-headline">Đang phân tích phiên...</div>
+          <p id="tierDetail" class="panel-desc">--</p>
+          <div class="kv-list">
+            <div><span>Đề xuất tầng:</span> <strong id="tierRecommended">--</strong></div>
+            <div><span>An toàn KV Cache khi đổi:</span> <strong id="tierCacheSafety">--</strong></div>
+          </div>
+          <div class="btn-row">
+            <button id="btnCopyTplStrategy" class="btn btn-ghost" type="button">Copy /model-strategy</button>
+            <button id="btnCopyTplSwarm" class="btn btn-ghost" type="button">Copy /swarm phân tầng</button>
+            <button id="btnCopyTplBoost" class="btn btn-ghost" type="button">Copy /boost</button>
+            <button id="btnCopyTplGoal" class="btn btn-ghost" type="button">Copy /goal an toàn</button>
+          </div>
+          <div id="tierCopyToast" class="text-green meta-item hidden" style="margin-top:6px">Đã sao chép mẫu lệnh vào Clipboard.</div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Rules, Skills &amp; Hooks Antigravity</span>
+            <span id="customOverheadPill" class="meta-mono">~0 tok cố định</span>
+          </div>
+          <div class="kv-list">
+            <div><span>Workspace:</span> <strong id="customWorkspaceLabel">--</strong></div>
+            <div><span>Hook tiền gửi (<code>hooks.json</code>):</span> <strong id="customHookStatus">Chưa cài</strong></div>
+            <div><span>Skill <code>model-strategy</code> / Rule dự án:</span> <strong id="customStrategyStatus">--</strong></div>
+          </div>
+          <div id="customItemsWrap" class="custom-list-wrap"></div>
+          <div class="btn-row">
+            <button id="btnInstallHook" class="btn btn-primary" type="button">Cài &amp; Bật Hook Antigravity</button>
+            <button id="btnDisableHook" class="btn btn-ghost" type="button">Tắt Hook</button>
+            <button id="btnGenModelRule" class="btn btn-ghost" type="button">Tạo Rule model-strategy</button>
+            <button id="btnRescanCustom" class="btn btn-ghost" type="button">Quét lại</button>
+          </div>
+          <div id="customFeedback" class="feedback-box hidden"></div>
+        </article>
+      </div>
+
+      <div class="kpi-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Bộ lọc Tiền gửi (Chặn trước khi gửi lên Server)</span>
+            <span id="filterModePill" class="meta-mono">STANDARD</span>
+          </div>
+          <p class="panel-desc">
+            Chặn tại máy qua <code>PreInvocation</code> / <code>UserPromptSubmit</code> khi phát hiện API Key, bí mật, mẫu vượt rào chính sách hoặc từ cấm trước khi rời máy tới server Anthropic / Google.
+          </p>
+          <div class="form-row">
+            <label>Mức lọc:
+              <select id="selFilterMode" class="field-select">
+                <option value="standard">Standard (Chặn đỏ · Cảnh báo vàng)</option>
+                <option value="strict">Strict (Chặn cả vùng xám)</option>
+                <option value="audit">Audit Only (Chỉ ghi nhật ký)</option>
+              </select>
+            </label>
+            <label class="inline-chk"><input id="chkAutoStrictAnthropic" type="checkbox" checked /> Tự siết Strict khi dùng Anthropic/Claude</label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkBlockSecrets" type="checkbox" checked /> Chặn Secrets / API Key</label>
+            <label class="inline-chk"><input id="chkBlockAupHard" type="checkbox" checked /> Chặn vi phạm AUP cứng</label>
+            <label class="inline-chk"><input id="chkWarnSensitive" type="checkbox" checked /> Cảnh báo ngữ cảnh nhạy cảm</label>
+            <label class="inline-chk"><input id="chkWarnInjection" type="checkbox" checked /> Cảnh báo Prompt Injection</label>
+          </div>
+          <div class="filter-terms-grid">
+            <label>Từ khóa CHẶN riêng (mỗi dòng 1 từ):
+              <textarea id="txtCustomBlock" class="field-textarea" rows="2" placeholder="VD: mật_khẩu_nội_bộ"></textarea>
+            </label>
+            <label>Từ khóa CẢNH BÁO / Allowlist (cách dòng):
+              <textarea id="txtCustomWarn" class="field-textarea" rows="2" placeholder="Từ cảnh báo riêng..."></textarea>
+            </label>
+            <label>Allowlist bỏ qua (mỗi dòng 1 chuỗi):
+              <textarea id="txtCustomAllow" class="field-textarea" rows="2" placeholder="VD: sk-ant-example-dummy"></textarea>
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btnSaveFilterRules" class="btn btn-primary" type="button">Lưu bộ lọc</button>
+            <button id="btnCopyClaudeHook" class="btn btn-ghost" type="button">Copy Hook Claude Code</button>
+          </div>
+          <div id="filterSaveFeedback" class="feedback-box hidden"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Kiểm tra Prompt Trước Khi Gửi (Preflight Sandbox)</span>
+            <span id="sandboxLatencyPill" class="meta-mono">--</span>
+          </div>
+          <div class="form-row">
+            <label>Model đích:
+              <select id="selSandboxModel" class="field-select">
+                <option value="claude-sonnet-4">Claude / Anthropic (Siết nghiêm)</option>
+                <option value="Gemini 4 Neon">Gemini 4 Neon / Carbon</option>
+                <option value="Gemini 4 Hydrogen">Gemini 4 Hydrogen</option>
+              </select>
+            </label>
+          </div>
+          <textarea id="txtSandboxPrompt" class="field-textarea sandbox-input" rows="5" placeholder="Dán thử prompt hoặc đoạn log vào đây để kiểm tra secret / chính sách trước khi gửi..."></textarea>
+          <div class="btn-row">
+            <button id="btnRunSandbox" class="btn btn-primary" type="button">Kiểm tra ngay</button>
+            <button id="btnMaskAndCopy" class="btn btn-ghost hidden" type="button">Che bí mật &amp; Copy</button>
+          </div>
+          <div id="sandboxVerdict" class="feedback-box hidden"></div>
+        </article>
+      </div>
+
+      <div class="kpi-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Hiệu suất theo Tầng Model</span>
+            <span id="modelStatsCountPill" class="meta-mono">0 model</span>
+          </div>
+          <div id="modelStatsTableWrap" class="table-wrap"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Nhật ký Chặn &amp; Cảnh báo Tiền gửi</span>
+            <button id="btnClearFilterLogs" class="btn-link" type="button">Xóa nhật ký</button>
+          </div>
+          <div id="filterEventsTableWrap" class="table-wrap"></div>
+        </article>
+      </div>
+    </main>
+  </div>
+
+  <!-- Safe History Cleanup Confirmation Modal -->
+  <div id="deleteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-head">
+        <strong id="deleteModalTitle">Xóa lịch sử phiên</strong>
+        <button id="btnCloseDeleteModal" class="btn-link" type="button">Đóng</button>
+      </div>
+      <p id="deleteModalDesc" class="panel-desc"></p>
+      <div class="radio-stack">
+        <label class="radio-opt">
+          <input type="radio" name="deleteMode" value="hide" checked />
+          <span>
+            <strong>Ẩn khỏi lịch sử HUD (Khuyên dùng)</strong>
+            <small>Giải phóng RAM và làm gọn danh sách, không xóa file của Antigravity IDE, có thể khôi phục lại.</small>
+          </span>
+        </label>
+        <label class="radio-opt radio-danger">
+          <input type="radio" name="deleteMode" value="purge_disk" />
+          <span>
+            <strong>Xóa vĩnh viễn thư mục log <code>brain/&lt;id&gt;</code> trên ổ đĩa</strong>
+            <small>Chỉ áp dụng cho phiên đã nghỉ (phiên đang chạy tự động được giữ lại). Không thể hoàn tác.</small>
+          </span>
+        </label>
+      </div>
+      <div id="deleteModalError" class="feedback-box hidden"></div>
+      <div class="modal-actions">
+        <button id="btnCancelDelete" class="btn btn-ghost" type="button">Hủy</button>
+        <button id="btnConfirmDelete" class="btn btn-danger" type="button">Xác nhận xóa</button>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/static/app.js"></script>

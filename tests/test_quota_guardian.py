@@ -145,6 +145,75 @@ class TestQuotaGuardian(unittest.TestCase):
         self.assertEqual(snap_reset["run_total_saved_tokens"], 0)
         self.assertEqual(snap_reset["lifetime_saved_tokens"], 0)
 
+    def test_evaluate_all_alerts_background_warm_session_and_skips_ancient(self) -> None:
+        guardian = QuotaGuardian(enable_os_toast=False)
+        settings = HudSettings(guard_mode="auto", auto_guard_tokens=50000)
+
+        active_small = SessionLedger(
+            session_id="s-active",
+            transcript_path=Path("a.jsonl"),
+            title="Active Small",
+            project_name="esp_nghich",
+            last_touch_ts=1290.0,
+        )
+        active_small.steps.append(
+            StepRecord(
+                step_index=1, llm_step_num=1, created_at="", timestamp=1290.0,
+                input_tokens=10000, cache_read_tokens=0, output_tokens=200,
+                context_tokens=10000, cache_ratio=0.0, fresh_ratio=1.0,
+                delta_context=10000, is_bloat=False, is_cache_miss=False,
+                miss_reason="", model="G4 Neon", model_changed=False, gap_seconds=0.0,
+            )
+        )
+
+        bg_warm = SessionLedger(
+            session_id="s-bg-warm",
+            transcript_path=Path("b.jsonl"),
+            title="Big Parallel",
+            project_name="Tool_bayba",
+            last_touch_ts=1000.0,
+        )
+        bg_warm.steps.append(
+            StepRecord(
+                step_index=1, llm_step_num=1, created_at="", timestamp=1000.0,
+                input_tokens=20000, cache_read_tokens=100000, output_tokens=300,
+                context_tokens=120000, cache_ratio=0.83, fresh_ratio=0.17,
+                delta_context=20000, is_bloat=False, is_cache_miss=False,
+                miss_reason="", model="G4 Carbon", model_changed=False, gap_seconds=10.0,
+            )
+        )
+
+        ancient = SessionLedger(
+            session_id="s-ancient",
+            transcript_path=Path("c.jsonl"),
+            title="Old Week Ago",
+            project_name="old_proj",
+            last_touch_ts=100.0,
+        )
+        ancient.steps.append(
+            StepRecord(
+                step_index=1, llm_step_num=1, created_at="", timestamp=100.0,
+                input_tokens=90000, cache_read_tokens=0, output_tokens=300,
+                context_tokens=90000, cache_ratio=0.0, fresh_ratio=1.0,
+                delta_context=90000, is_bloat=False, is_cache_miss=False,
+                miss_reason="", model="G4 Carbon", model_changed=False, gap_seconds=0.0,
+            )
+        )
+
+        sessions = {"s-active": active_small, "s-bg-warm": bg_warm, "s-ancient": ancient}
+        fsm_by_sid = {
+            "s-active": {"ttl_remaining_s": 290.0, "phase": "IDLE_COOLING", "total_tpu_wait_s": 0.0},
+            "s-bg-warm": {"ttl_remaining_s": 25.0, "phase": "IDLE_COOLING", "total_tpu_wait_s": 0.0},
+            "s-ancient": {"ttl_remaining_s": 0.0, "phase": "IDLE_COOLING", "total_tpu_wait_s": 0.0},
+        }
+        out = guardian.evaluate_all(1275.0, sessions, fsm_by_sid, "s-active", {}, settings)
+        self.assertTrue(out["guard_active"])
+        self.assertEqual(out["guarded_warm_count"], 1)
+        self.assertEqual(len(out["triggered_alerts"]), 1)
+        self.assertEqual(out["triggered_alert"]["session_id"], "s-bg-warm")
+        self.assertEqual(out["triggered_alert"]["milestone"], 30)
+        self.assertIn("Tool_bayba", out["triggered_alert"]["title"])
+
 
 if __name__ == "__main__":
     unittest.main()

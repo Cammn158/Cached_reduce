@@ -23,12 +23,18 @@ function New-HudShortcut {
     if (-not (Test-Path $TargetPath)) {
         throw "Target script missing: $TargetPath"
     }
+    $IconPath = Join-Path $ProjectDir "static\hud_icon.ico"
     $LnkPath = Join-Path $DesktopDir "$ShortcutName.lnk"
     $Shortcut = $Shell.CreateShortcut($LnkPath)
     $Shortcut.TargetPath = $TargetPath
     $Shortcut.WorkingDirectory = $ProjectDir
     $Shortcut.Description = $Description
-    $Shortcut.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
+    $Shortcut.WindowStyle = 7
+    if (Test-Path $IconPath) {
+        $Shortcut.IconLocation = "$IconPath,0"
+    } else {
+        $Shortcut.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
+    }
     $Shortcut.Save()
     Write-Output "Created shortcut: $LnkPath -> $TargetPath"
 }

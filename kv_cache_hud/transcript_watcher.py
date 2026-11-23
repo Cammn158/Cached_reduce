@@ -2,17 +2,106 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sqlite3
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import unquote
 
 _RE_ISO_FRAC = re.compile(r"(\.\d{6})\d+")
 _RE_MODEL_CHANGE = re.compile(r"`Model Selection` from .+?\s+to\s+([^\.\n]+)")
 _RE_USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _RE_CREATED_AT = re.compile(r"^Created At:\s*(.+)$", re.MULTILINE)
 _RE_COMPLETED_AT = re.compile(r"^Completed At:\s*(.+)$", re.MULTILINE)
+_RE_CHECK_DONE = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+")
+_RE_CHECK_TODO = re.compile(r"^\s*[-*]\s+\[\s\]\s+")
+
+DEFAULT_PROJECT_NAME = "Chưa gắn dự án"
+
+
+def parse_workspace_uri(raw: str) -> Tuple[str, str]:
+    s = (raw or "").strip()
+    if not s:
+        return "", DEFAULT_PROJECT_NAME
+    uri = s
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list) and arr:
+                uri = str(arr[0] or "").strip()
+        except json.JSONDecodeError:
+            pass
+    if not uri:
+        return "", DEFAULT_PROJECT_NAME
+    decoded = unquote(uri)
+    if decoded.lower().startswith("file:///"):
+        decoded = decoded[8:]
+    elif decoded.lower().startswith("file://"):
+        decoded = decoded[7:]
+    decoded = decoded.replace("\\", "/").rstrip("/")
+    if not decoded:
+        return "", DEFAULT_PROJECT_NAME
+    parts = [p for p in decoded.split("/") if p]
+    project = parts[-1] if parts else DEFAULT_PROJECT_NAME
+    return decoded, project
+
+
+def _basename(path_str: str) -> str:
+    cleaned = path_str.strip().strip('"').replace("\\", "/").rstrip("/")
+    if not cleaned:
+        return ""
+    return cleaned.split("/")[-1]
+
+
+def _summarize_tool_actions(tool_calls: Any, ts: float, step_index: int) -> List[Dict[str, Any]]:
+    if not isinstance(tool_calls, list):
+        return []
+    actions: List[Dict[str, Any]] = []
+    for item in tool_calls:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        args = item.get("args") if isinstance(item.get("args"), dict) else {}
+        path_val = ""
+        for key in ("Path", "AbsolutePath", "TargetFile", "file_path"):
+            v = args.get(key)
+            if isinstance(v, str) and v.strip():
+                path_val = v.strip().strip('"')
+                break
+
+        if name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+            verb, target = "Sửa", _basename(path_val)
+        elif name in ("write_file", "write_to_file"):
+            verb, target = "Tạo", _basename(path_val)
+        elif name in ("read_file", "view_file"):
+            verb, target = "Đọc", _basename(path_val)
+        elif name == "run_command":
+            summary = str(args.get("toolSummary") or "").strip().strip('"')
+            cmd = str(args.get("CommandLine") or "").strip().strip('"')
+            target = summary or (cmd[:48] + ("..." if len(cmd) > 48 else ""))
+            verb = "Chạy lệnh"
+        elif name in ("invoke_subagent", "swarm"):
+            target = str(args.get("Role") or args.get("TypeName") or args.get("name") or "").strip().strip('"')
+            verb = "Gọi tác tử"
+        else:
+            verb = name
+            target = _basename(path_val) if path_val else ""
+
+        actions.append(
+            {
+                "ts": ts,
+                "step_index": step_index,
+                "tool": name,
+                "verb": verb,
+                "target": target,
+            }
+        )
+    return actions
 
 
 def parse_iso_timestamp(value: str) -> Optional[float]:
@@ -136,6 +225,12 @@ class SessionLedger:
     db_status: str = ""
     not_fully_idle: bool = False
     workspace: str = ""
+    workspace_path: str = ""
+    project_name: str = DEFAULT_PROJECT_NAME
+    parent_session_id: str = ""
+    agent_name: str = ""
+    nesting_depth: int = 0
+    preview: str = ""
     file_offset: int = 0
     file_mtime: float = 0.0
     current_model: str = "Unknown"
@@ -156,23 +251,38 @@ class SessionLedger:
     last_user_prompt: str = ""
     first_user_prompt: str = ""
     recent_files: List[str] = field(default_factory=list)
+    recent_actions: List[Dict[str, Any]] = field(default_factory=list)
+    checklist_done: int = 0
+    checklist_total: int = 0
+    checklist_source: str = ""
     _prev_generic_done_ts: float = 0.0
     _prev_user_ts: float = 0.0
     _model_before_last: str = ""
 
-    def summary_dict(self, alias: str = "") -> Dict[str, Any]:
+    @property
+    def is_running(self) -> bool:
+        return self.db_status == "CASCADE_RUN_STATUS_RUNNING" or self.not_fully_idle
+
+    def summary_dict(self, alias: str = "", tag: str = "") -> Dict[str, Any]:
         total_prompt = self.total_cache_read + self.total_fresh_input
         cache_pct = (self.total_cache_read / total_prompt * 100.0) if total_prompt > 0 else 0.0
         fresh_pct = (self.total_fresh_input / total_prompt * 100.0) if total_prompt > 0 else 0.0
         last_step = self.steps[-1] if self.steps else None
         return {
             "session_id": self.session_id,
-            "title": alias or self.title or self.session_id[:12],
-            "raw_title": self.title or self.session_id[:12],
+            "title": alias or self.title or self.agent_name or self.session_id[:12],
+            "raw_title": self.title or self.agent_name or self.session_id[:12],
             "alias": alias,
+            "tag": tag,
             "db_status": self.db_status,
             "not_fully_idle": self.not_fully_idle,
+            "is_running": self.is_running,
             "workspace": self.workspace,
+            "workspace_path": self.workspace_path,
+            "project_name": self.project_name or DEFAULT_PROJECT_NAME,
+            "parent_session_id": self.parent_session_id,
+            "agent_name": self.agent_name,
+            "nesting_depth": self.nesting_depth,
             "file_mtime": self.file_mtime,
             "current_model": self.current_model,
             "llm_steps": len(self.steps),
@@ -186,6 +296,15 @@ class SessionLedger:
             "bloat_count": self.bloat_count,
             "current_context": last_step.context_tokens if last_step else 0,
             "last_touch_ts": self.last_touch_ts,
+            "first_user_prompt": self.first_user_prompt,
+            "last_user_prompt": self.last_user_prompt,
+            "recent_files": list(self.recent_files[-6:]),
+            "recent_actions": list(self.recent_actions[-5:]),
+            "checklist_done": self.checklist_done,
+            "checklist_total": self.checklist_total,
+            "checklist_source": self.checklist_source,
+            "pending_hint": self.pending_hint,
+            "pending_tools": list(self.pending_tools),
         }
 
 
@@ -197,6 +316,7 @@ class TranscriptWatcher:
         bloat_threshold: int = 15000,
         miss_ratio_threshold: float = 0.50,
         miss_min_prev_context: int = 10000,
+        hidden_session_ids: Optional[Iterable[str]] = None,
     ) -> None:
         self.antigravity_dir = antigravity_dir
         self.brain_dir = antigravity_dir / "brain"
@@ -205,9 +325,11 @@ class TranscriptWatcher:
         self.bloat_threshold = bloat_threshold
         self.miss_ratio_threshold = miss_ratio_threshold
         self.miss_min_prev_context = miss_min_prev_context
+        self.hidden_sessions: Set[str] = {str(x) for x in (hidden_session_ids or []) if str(x).strip()}
         self.sessions: Dict[str, SessionLedger] = {}
         self._last_db_scan = 0.0
         self._db_meta: Dict[str, Dict[str, Any]] = {}
+        self._checklist_cache: Dict[str, Tuple[float, int, int]] = {}
 
     def _refresh_db_metadata(self, now: float, force: bool = False) -> None:
         if not force and (now - self._last_db_scan) < 1.0:
@@ -219,20 +341,44 @@ class TranscriptWatcher:
         try:
             # Read-only URI avoids acquiring write locks on Antigravity's WAL database.
             con = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True, timeout=0.5)
-            rows = con.execute(
-                "SELECT conversation_id, title, step_count, last_modified_time, "
-                "workspace_uris, status, not_fully_idle "
-                "FROM conversation_summaries"
-            ).fetchall()
+            extended = True
+            try:
+                rows = con.execute(
+                    "SELECT conversation_id, title, step_count, last_modified_time, "
+                    "workspace_uris, status, not_fully_idle, "
+                    "parent_conversation_id, agent_name, nesting_depth, preview "
+                    "FROM conversation_summaries"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                extended = False
+                rows = con.execute(
+                    "SELECT conversation_id, title, step_count, last_modified_time, "
+                    "workspace_uris, status, not_fully_idle "
+                    "FROM conversation_summaries"
+                ).fetchall()
+
             meta: Dict[str, Dict[str, Any]] = {}
-            for cid, title, step_count, mtime_str, ws, status, not_idle in rows:
+            for row in rows:
+                cid, title, step_count, mtime_str, ws, status, not_idle = row[:7]
+                parent_id = str(row[7] or "") if extended else ""
+                agent_name = str(row[8] or "") if extended else ""
+                depth = int(row[9] or 0) if extended else 0
+                preview = str(row[10] or "") if extended else ""
+                ws_str = str(ws or "")
+                ws_path, proj_name = parse_workspace_uri(ws_str)
                 meta[str(cid)] = {
                     "title": str(title or ""),
                     "step_count": int(step_count or 0),
                     "mtime_ts": parse_iso_timestamp(str(mtime_str or "")) or 0.0,
-                    "workspace": str(ws or ""),
+                    "workspace": ws_str,
+                    "workspace_path": ws_path,
+                    "project_name": proj_name,
                     "status": str(status or ""),
                     "not_fully_idle": bool(not_idle),
+                    "parent_session_id": parent_id,
+                    "agent_name": agent_name,
+                    "nesting_depth": depth,
+                    "preview": preview,
                 }
             self._db_meta = meta
         except sqlite3.Error:
@@ -251,7 +397,7 @@ class TranscriptWatcher:
             if not entry.is_dir():
                 continue
             sid = entry.name
-            if sid == "tempmediaStorage":
+            if sid == "tempmediaStorage" or sid in self.hidden_sessions:
                 continue
             tpath = entry / ".system_generated" / "logs" / "transcript.jsonl"
             if not tpath.exists():
@@ -316,8 +462,10 @@ class TranscriptWatcher:
             in_tok = int(obj.get("input_tokens") or 0)
             cache_tok = int(obj.get("cache_read_tokens") or 0)
             out_tok = int(obj.get("output_tokens") or 0)
+            step_idx = int(obj.get("step_index") or 0)
             tools = _extract_tool_names(obj.get("tool_calls"))
             self._record_recent_files(ledger, obj.get("tool_calls"))
+            self._record_recent_actions(ledger, obj.get("tool_calls"), ts, step_idx)
 
             if tools:
                 ledger.pending_hint = "TOOL_LOCAL"
@@ -431,15 +579,99 @@ class TranscriptWatcher:
                     if len(ledger.recent_files) > 12:
                         ledger.recent_files.pop(0)
 
+    @staticmethod
+    def _record_recent_actions(
+        ledger: SessionLedger,
+        tool_calls: Any,
+        ts: float,
+        step_index: int,
+    ) -> None:
+        for act in _summarize_tool_actions(tool_calls, ts, step_index):
+            ledger.recent_actions.append(act)
+            if len(ledger.recent_actions) > 10:
+                ledger.recent_actions.pop(0)
+
+    @staticmethod
+    def _apply_db_meta(ledger: SessionLedger, meta: Optional[Dict[str, Any]]) -> None:
+        if not meta:
+            return
+        if meta["title"]:
+            ledger.title = meta["title"]
+        ledger.db_status = meta["status"]
+        ledger.not_fully_idle = meta["not_fully_idle"]
+        ledger.workspace = meta["workspace"]
+        ledger.workspace_path = meta["workspace_path"]
+        ledger.project_name = meta["project_name"] or DEFAULT_PROJECT_NAME
+        ledger.parent_session_id = meta["parent_session_id"]
+        ledger.agent_name = meta["agent_name"]
+        ledger.nesting_depth = meta["nesting_depth"]
+        ledger.preview = meta["preview"]
+
+    def _scan_checklist(self, ledger: SessionLedger) -> None:
+        candidates: List[Path] = []
+        try:
+            session_dir = ledger.transcript_path.parents[2]
+            if session_dir.exists():
+                for p in session_dir.iterdir():
+                    if p.is_file() and p.suffix.lower() == ".md":
+                        candidates.append(p)
+        except (IndexError, OSError):
+            pass
+
+        extra_md = 0
+        for fp in reversed(ledger.recent_files):
+            if extra_md >= 2:
+                break
+            if fp.lower().endswith(".md"):
+                p = Path(fp)
+                if p not in candidates:
+                    candidates.append(p)
+                    extra_md += 1
+
+        best_done = 0
+        best_total = 0
+        best_source = ""
+        for md_path in candidates:
+            try:
+                st = md_path.stat()
+            except OSError:
+                continue
+            if st.st_size <= 0 or st.st_size > 131072:
+                continue
+            key = str(md_path)
+            cached = self._checklist_cache.get(key)
+            if cached and cached[0] == st.st_mtime:
+                done_c, total_c = cached[1], cached[2]
+            else:
+                try:
+                    text = md_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                done_c = 0
+                todo_c = 0
+                for line in text.splitlines():
+                    if _RE_CHECK_DONE.match(line):
+                        done_c += 1
+                    elif _RE_CHECK_TODO.match(line):
+                        todo_c += 1
+                total_c = done_c + todo_c
+                if len(self._checklist_cache) > 400:
+                    self._checklist_cache.clear()
+                self._checklist_cache[key] = (st.st_mtime, done_c, total_c)
+
+            if total_c > best_total:
+                best_done = done_c
+                best_total = total_c
+                best_source = md_path.name
+
+        ledger.checklist_done = best_done
+        ledger.checklist_total = best_total
+        ledger.checklist_source = best_source
+
     def _sync_session(self, ledger: SessionLedger) -> List[StepRecord]:
         new_steps: List[StepRecord] = []
         meta = self._db_meta.get(ledger.session_id)
-        if meta:
-            if meta["title"]:
-                ledger.title = meta["title"]
-            ledger.db_status = meta["status"]
-            ledger.not_fully_idle = meta["not_fully_idle"]
-            ledger.workspace = meta["workspace"]
+        self._apply_db_meta(ledger, meta)
 
         try:
             st = ledger.transcript_path.stat()
@@ -451,12 +683,7 @@ class TranscriptWatcher:
             sid = ledger.session_id
             tpath = ledger.transcript_path
             ledger = SessionLedger(session_id=sid, transcript_path=tpath)
-            if meta:
-                if meta["title"]:
-                    ledger.title = meta["title"]
-                ledger.db_status = meta["status"]
-                ledger.not_fully_idle = meta["not_fully_idle"]
-                ledger.workspace = meta["workspace"]
+            self._apply_db_meta(ledger, meta)
             self.sessions[sid] = ledger
 
         ledger.file_mtime = st.st_mtime
@@ -482,7 +709,95 @@ class TranscriptWatcher:
             if rec is not None:
                 new_steps.append(rec)
 
+        self._scan_checklist(ledger)
         return new_steps
+
+    def get_descendant_ids(self, root_sid: str) -> List[str]:
+        children_map: Dict[str, List[str]] = {}
+        for sid, ledger in self.sessions.items():
+            if ledger.parent_session_id:
+                children_map.setdefault(ledger.parent_session_id, []).append(sid)
+        visited: Set[str] = {root_sid}
+        result: List[str] = []
+        queue: deque[str] = deque(children_map.get(root_sid, []))
+        while queue:
+            cid = queue.popleft()
+            if cid in visited:
+                continue
+            visited.add(cid)
+            result.append(cid)
+            for nxt in children_map.get(cid, []):
+                if nxt not in visited:
+                    queue.append(nxt)
+        return result
+
+    def is_session_running(self, sid: str) -> bool:
+        ledger = self.sessions.get(sid)
+        if ledger and ledger.is_running:
+            return True
+        meta = self._db_meta.get(sid)
+        if meta and (meta["status"] == "CASCADE_RUN_STATUS_RUNNING" or meta["not_fully_idle"]):
+            return True
+        return False
+
+    def hide_sessions(self, session_ids: Iterable[str]) -> Dict[str, Any]:
+        deleted: List[str] = []
+        skipped_running: List[str] = []
+        errors: List[str] = []
+        for raw_sid in session_ids:
+            sid = str(raw_sid or "").strip()
+            if not sid:
+                continue
+            if self.is_session_running(sid):
+                skipped_running.append(sid)
+                continue
+            self.hidden_sessions.add(sid)
+            self.sessions.pop(sid, None)
+            deleted.append(sid)
+        return {"deleted_ids": deleted, "skipped_running": skipped_running, "errors": errors}
+
+    def purge_sessions_disk(self, session_ids: Iterable[str]) -> Dict[str, Any]:
+        deleted: List[str] = []
+        skipped_running: List[str] = []
+        errors: List[str] = []
+        brain_root = self.brain_dir.resolve()
+        for raw_sid in session_ids:
+            sid = str(raw_sid or "").strip()
+            if not sid:
+                continue
+            if "/" in sid or "\\" in sid or ".." in sid:
+                errors.append(f"Invalid session id: {sid}")
+                continue
+            if self.is_session_running(sid):
+                skipped_running.append(sid)
+                continue
+            target = (self.brain_dir / sid).resolve()
+            if target.parent != brain_root:
+                errors.append(f"Unsafe target path for {sid}")
+                continue
+            if target.exists():
+                try:
+                    shutil.rmtree(target)
+                except OSError as exc:
+                    errors.append(f"{sid}: {exc}")
+                    continue
+            self.sessions.pop(sid, None)
+            self.hidden_sessions.discard(sid)
+            deleted.append(sid)
+        return {"deleted_ids": deleted, "skipped_running": skipped_running, "errors": errors}
+
+    def restore_hidden_sessions(self, session_ids: Optional[Iterable[str]] = None) -> List[str]:
+        if session_ids is None:
+            restored = sorted(self.hidden_sessions)
+            self.hidden_sessions.clear()
+            return restored
+        restored = []
+        for raw_sid in session_ids:
+            sid = str(raw_sid or "").strip()
+            if sid in self.hidden_sessions:
+                self.hidden_sessions.discard(sid)
+                restored.append(sid)
+        return restored
 
     def poll(self, now: float, force_db: bool = False) -> Dict[str, List[StepRecord]]:
         self._refresh_db_metadata(now, force=force_db)
@@ -501,10 +816,7 @@ class TranscriptWatcher:
         if not auto_follow and pinned_id in self.sessions:
             return pinned_id
 
-        running = [
-            s for s in self.sessions.values()
-            if s.db_status == "CASCADE_RUN_STATUS_RUNNING" or s.not_fully_idle
-        ]
+        running = [s for s in self.sessions.values() if s.is_running]
         if running:
             running.sort(key=lambda s: s.file_mtime, reverse=True)
             return running[0].session_id
