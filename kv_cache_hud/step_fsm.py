@@ -156,6 +156,7 @@ class StepLifecycleFSM:
         new_steps: List[StepRecord],
         net_snap: Dict[str, object],
         proc_info: Dict[str, object],
+        hook_signals: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, object]:
         if ledger is None:
             return self._empty_output(net_snap)
@@ -176,7 +177,10 @@ class StepLifecycleFSM:
             st.endpoint_switched_in_cycle = True
 
         proc_tools = list(proc_info.get("active_tool_procs", []))
-        is_running = ledger.not_fully_idle or ledger.db_status == "CASCADE_RUN_STATUS_RUNNING"
+        hook_tools = list((hook_signals or {}).get("active_hook_tools") or [])
+        hook_tool_end_ts = float((hook_signals or {}).get("last_tool_end_ts") or 0.0)
+        hook_tool_just_ended = hook_tool_end_ts > st.phase_started_ts and not hook_tools
+        is_running = ledger.not_fully_idle or ledger.db_status == "CASCADE_RUN_STATUS_RUNNING" or bool(hook_tools)
 
         # Commit newly flushed PLANNER_RESPONSE steps first.
         if new_steps:
@@ -230,11 +234,11 @@ class StepLifecycleFSM:
         else:
             # Advance live state machine on 100ms telemetry ticks.
             if st.phase == PHASE_IDLE:
-                if ledger.pending_hint == "TOOL_LOCAL" or (is_running and proc_tools):
+                if hook_tools or ledger.pending_hint == "TOOL_LOCAL" or (is_running and proc_tools):
                     st.phase = PHASE_TOOL
                     st.phase_started_ts = now
                     st.cycle_started_ts = now
-                    st.active_tools = list(ledger.pending_tools) or proc_tools
+                    st.active_tools = hook_tools or list(ledger.pending_tools) or proc_tools
                 elif ledger.pending_hint == "WAITING_TPU" and is_running:
                     st.phase = PHASE_UPLOAD_TTFB
                     st.phase_started_ts = ledger.pending_hint_ts or now
@@ -252,10 +256,10 @@ class StepLifecycleFSM:
 
             elif st.phase == PHASE_TOOL:
                 st.tool_elapsed_s = max(0.0, now - st.phase_started_ts)
-                if ledger.pending_tools or proc_tools:
-                    st.active_tools = list(ledger.pending_tools) or proc_tools
-                if ledger.pending_hint == "WAITING_TPU" or (
-                    not proc_tools and delta_out >= UPLOAD_TRIGGER_BYTES and st.tool_elapsed_s >= 0.4
+                if hook_tools or ledger.pending_tools or proc_tools:
+                    st.active_tools = hook_tools or list(ledger.pending_tools) or proc_tools
+                if hook_tool_just_ended or ledger.pending_hint == "WAITING_TPU" or (
+                    not proc_tools and not hook_tools and delta_out >= UPLOAD_TRIGGER_BYTES and st.tool_elapsed_s >= 0.4
                 ):
                     st.phase = PHASE_UPLOAD_TTFB
                     st.phase_started_ts = now
@@ -348,6 +352,7 @@ class StepLifecycleFSM:
         net_snap: Dict[str, object],
         proc_info: Dict[str, object],
         active_sid: str,
+        hook_signals_by_sid: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Dict[str, object]]:
         for stale_sid in list(self.states.keys()):
             if stale_sid not in sessions:
@@ -363,6 +368,7 @@ class StepLifecycleFSM:
             "endpoint_switched": False,
         }
         empty_proc: Dict[str, object] = {"active_tool_procs": []}
+        signals_map = hook_signals_by_sid or {}
 
         results: Dict[str, Dict[str, object]] = {}
         for sid, ledger in sessions.items():
@@ -374,7 +380,14 @@ class StepLifecycleFSM:
                 s_net, s_proc = net_snap, empty_proc
             else:
                 s_net, s_proc = zero_net, empty_proc
-            results[sid] = self.update(now, ledger, new_steps, s_net, s_proc)
+            results[sid] = self.update(
+                now,
+                ledger,
+                new_steps,
+                s_net,
+                s_proc,
+                hook_signals=signals_map.get(sid),
+            )
 
         if active_sid and active_sid in self.states:
             self.state = self.states[active_sid]

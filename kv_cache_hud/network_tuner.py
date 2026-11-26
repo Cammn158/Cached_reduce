@@ -102,12 +102,51 @@ def read_wsl_keepalive(distro: str, distro_running: bool) -> Dict[str, Any]:
         }
 
 
-def apply_keepalive_15s() -> Dict[str, Any]:
+def _run_elevated_powershell(ps_command: str) -> tuple[bool, str]:
+    escaped = ps_command.replace('"', '\\"')
+    wrapper = (
+        f'$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru '
+        f'-ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command {escaped}"; '
+        f'exit $p.ExitCode'
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", wrapper],
+            capture_output=True,
+            timeout=30.0,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            return True, ""
+        return False, (proc.stderr or proc.stdout or f"UAC exit {proc.returncode}").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
+def apply_keepalive_15s(elevate_uac: bool = False) -> Dict[str, Any]:
     if not is_user_admin():
+        if elevate_uac:
+            ok_uac, err = _run_elevated_powershell(ENABLE_PS_CMD)
+            status = read_windows_keepalive()
+            if ok_uac and status["is_optimized"]:
+                return {
+                    "ok": True,
+                    "requires_admin": False,
+                    "message": "Đã áp dụng TCP KeepAliveTime = 15000ms & KeepAliveInterval = 5000ms qua UAC.",
+                    "status": status,
+                }
+            return {
+                "ok": False,
+                "requires_admin": True,
+                "message": f"Không thể nâng quyền UAC ({err or 'người dùng đã hủy'}). Có thể chạy tay lệnh PowerShell bên dưới.",
+                "powershell_cmd": ENABLE_PS_CMD,
+                "status": status,
+            }
         return {
             "ok": False,
             "requires_admin": True,
-            "message": "Cần chạy bằng run_hud_admin.bat (quyền Administrator) để ghi Registry HKLM, hoặc chạy lệnh PowerShell kèm theo.",
+            "message": "Cần quyền Administrator để ghi Registry HKLM (hoặc bật UAC 1 chạm / chạy lệnh PowerShell kèm theo).",
             "powershell_cmd": ENABLE_PS_CMD,
             "status": read_windows_keepalive(),
         }
@@ -131,12 +170,29 @@ def apply_keepalive_15s() -> Dict[str, Any]:
         }
 
 
-def restore_keepalive_default() -> Dict[str, Any]:
+def restore_keepalive_default(elevate_uac: bool = False) -> Dict[str, Any]:
     if not is_user_admin():
+        if elevate_uac:
+            ok_uac, err = _run_elevated_powershell(RESTORE_PS_CMD)
+            status = read_windows_keepalive()
+            if ok_uac and status["is_default"]:
+                return {
+                    "ok": True,
+                    "requires_admin": False,
+                    "message": "Đã khôi phục KeepAliveTime về mặc định Windows (7,200,000 ms / 2 giờ) qua UAC.",
+                    "status": status,
+                }
+            return {
+                "ok": False,
+                "requires_admin": True,
+                "message": f"Không thể nâng quyền UAC ({err or 'người dùng đã hủy'}). Có thể chạy tay lệnh PowerShell bên dưới.",
+                "powershell_cmd": RESTORE_PS_CMD,
+                "status": status,
+            }
         return {
             "ok": False,
             "requires_admin": True,
-            "message": "Cần chạy bằng run_hud_admin.bat (quyền Administrator) để xóa key Registry về mặc định Windows.",
+            "message": "Cần quyền Administrator để xóa key Registry về mặc định Windows.",
             "powershell_cmd": RESTORE_PS_CMD,
             "status": read_windows_keepalive(),
         }

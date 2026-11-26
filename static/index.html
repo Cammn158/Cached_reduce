@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Cache &amp; Latency HUD</title>
+  <title>KenShield Defender</title>
   <link rel="icon" type="image/x-icon" href="/static/hud_icon.ico" />
   <link rel="icon" type="image/png" href="/static/hud_logo.png" />
   <link rel="stylesheet" href="/static/styles.css" />
@@ -13,7 +13,7 @@
     <header class="hud-header">
       <div class="header-left">
         <img class="brand-logo" src="/static/hud_logo.png" alt="" width="22" height="22" />
-        <span class="brand-title">Cache &amp; Latency HUD</span>
+        <span class="brand-title">KenShield Defender <span id="hudVersionTag" class="meta-mono">v3.0</span></span>
         <span class="meta-sep"></span>
         <span id="liveBadge" class="status-tag status-live">LIVE</span>
         <span id="modeBadge" class="meta-item">USER</span>
@@ -21,6 +21,9 @@
         <span id="savedBadge" class="meta-item text-green">Tiết kiệm +0</span>
       </div>
       <div class="header-actions">
+        <button id="btnMasterShield" class="btn btn-primary" type="button" title="Bật/tắt nhanh toàn bộ lá chắn KenShield Defender mà không cần tắt plugin">KenShield: BẬT</button>
+        <button id="btnNewSessionHandoff" class="btn btn-primary hidden" type="button" title="Tạo cuộc hội thoại mới trong Antigravity nạp sẵn Smart Handoff (Zero Copy-Paste)">Sang phiên mới</button>
+        <button id="btnAttachDiag" class="btn btn-ghost hidden" type="button" title="Gắn chẩn đoán Cache/Bloat vào tin nhắn kế tiếp của Agent">Gắn chẩn đoán</button>
         <button id="btnCopyHandoff" class="btn btn-ghost" type="button">Copy Handoff</button>
         <button id="btnExportJson" class="btn btn-ghost" type="button">Xuất JSON</button>
         <button id="btnToggleSound" class="btn btn-ghost" type="button">Chuông: Bật</button>
@@ -102,10 +105,60 @@
       <button class="tab-btn" data-tab="steps" type="button">Từng bước</button>
       <button class="tab-btn" data-tab="network" type="button">Mạng &amp; Cảnh báo</button>
       <button class="tab-btn" data-tab="agent" type="button">Điều phối &amp; Bảo vệ</button>
+      <button class="tab-btn" data-tab="promptlab" type="button">Prompt Lab</button>
     </nav>
 
     <!-- TAB 1: OVERVIEW -->
     <main id="tab-overview" class="tab-panel active">
+      <!-- v3.0 KenShield Active Shields & Telemetry Strip (1-click toggle) -->
+      <section class="shields-strip" id="v2ShieldsStrip">
+        <button id="pillColdCache" class="shield-pill shield-on" type="button" title="Bấm để BẬT/TẮT nhanh Cold-Cache Guard (phanh trước khi gửi tin vào phiên hết TTL)">
+          <span class="shield-dot"></span>
+          <span>Cold-Cache</span>
+          <strong id="pillColdCacheVal">ON · 0</strong>
+        </button>
+        <button id="pillBloatShield" class="shield-pill shield-on" type="button" title="Bấm để BẬT/TẮT nhanh Output Diet & Bloat Shield (nén log lệnh ồn + cắt đọc file lớn)">
+          <span class="shield-dot"></span>
+          <span>Output Diet</span>
+          <strong id="pillBloatShieldVal">ON · 0</strong>
+        </button>
+        <button id="pillDupRead" class="shield-pill shield-on" type="button" title="Bấm để BẬT/TẮT nhanh Duplicate-Read Guard (chặn AI đọc lặp tệp chưa thay đổi)">
+          <span class="shield-dot"></span>
+          <span>Dup-Read</span>
+          <strong id="pillDupReadVal">ON · 0</strong>
+        </button>
+        <button id="pillSpendCap" class="shield-pill shield-on" type="button" title="Bấm để BẬT/TẮT nhanh Task Spend Cap (phanh khi vượt trần tool call / Fresh Input; tự miễn khi chạy /goal)">
+          <span class="shield-dot"></span>
+          <span>Spend Cap</span>
+          <strong id="pillSpendCapVal">ON · 0</strong>
+        </button>
+        <button id="pillDoomLoop" class="shield-pill shield-on" type="button" title="Bấm để BẬT/TẮT nhanh Doom-Loop Breaker (phanh khi công cụ lỗi liên tiếp)">
+          <span class="shield-dot"></span>
+          <span>Doom-Loop</span>
+          <strong id="pillDoomLoopVal">ON · 0</strong>
+        </button>
+        <button id="pillVerifyGate" class="shield-pill shield-on" type="button" title="Bấm để BẬT/TẮT nhanh Stop Verification Gate (nhắc kiểm chứng sau khi sửa code)">
+          <span class="shield-dot"></span>
+          <span>Verify Gate</span>
+          <strong id="pillVerifyGateVal">ON</strong>
+        </button>
+        <button id="pillHygiene" class="shield-pill shield-info" type="button" title="Điểm Vệ sinh Ngữ cảnh (chống Context Rot). Bấm để xem chi tiết.">
+          <span class="shield-dot"></span>
+          <span>Hygiene</span>
+          <strong id="pillHygieneVal">100 · CLEAN</strong>
+        </button>
+        <button id="pillShadowTax" class="shield-pill shield-info" type="button" title="Thuế nền Shadow Tax (Rules always_on + Skills + MCP Schemas). Bấm để xem chi tiết.">
+          <span class="shield-dot"></span>
+          <span>Shadow Tax</span>
+          <strong id="pillShadowTaxVal">--</strong>
+        </button>
+        <button id="pillBurnToday" class="shield-pill shield-info" type="button" title="Tốc độ đốt Fresh Input hôm nay & trung vị ấm/bước. Bấm để xem Burn-Rate 7 ngày.">
+          <span class="shield-dot"></span>
+          <span>Burn hôm nay</span>
+          <strong id="pillBurnTodayVal">--</strong>
+        </button>
+      </section>
+
       <div class="kpi-grid">
         <!-- Card 1: Cache Read vs Fresh Input + Savings -->
         <article class="panel">
@@ -165,6 +218,7 @@
             <span id="ttlUrgentLabel" class="text-muted"></span>
             <div class="urgent-actions">
               <button id="btnJumpUrgent" class="btn-link" type="button">Mở phiên</button>
+              <button id="btnNewSessionUrgent" class="btn-link text-green hidden" type="button">Sang phiên mới</button>
               <button id="btnHandoffUrgent" class="btn-link text-yellow" type="button">Copy Handoff</button>
             </div>
           </div>
@@ -274,11 +328,32 @@
 
       <article class="panel">
         <div class="panel-head">
-          <span class="panel-title">Chuyển ngữ cảnh (Handoff khi hết TTL)</span>
-          <button id="btnCopyHandoffBox" class="btn btn-primary" type="button">Copy tóm tắt</button>
+          <span class="panel-title">Chuyển ngữ cảnh (Smart Handoff v2 · kèm Git Diff &amp; Checklist)</span>
+          <div class="btn-row" style="margin-top:0">
+            <button id="btnLaunchHandoffBox" class="btn btn-primary hidden" type="button">Mở phiên mới (1-Click)</button>
+            <button id="btnCopyHandoffBox" class="btn btn-ghost" type="button">Copy tóm tắt</button>
+          </div>
         </div>
         <textarea id="handoffTextarea" class="handoff-textarea" readonly></textarea>
       </article>
+
+      <div class="kpi-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Tốc độ đốt Quota 7 ngày (Burn-Rate)</span>
+            <span id="burnRateMetaPill" class="meta-mono">--</span>
+          </div>
+          <div id="dailyBurnTableWrap" class="table-wrap"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Top Tệp &amp; Công cụ tốn Fresh / gây Bloat</span>
+            <span id="costAttrMetaPill" class="meta-mono">--</span>
+          </div>
+          <div id="costAttrTableWrap" class="table-wrap"></div>
+        </article>
+      </div>
     </main>
 
     <!-- TAB 3: STEP INSPECTOR -->
@@ -433,6 +508,9 @@
             Chặn tại máy qua <code>PreInvocation</code> / <code>UserPromptSubmit</code> khi phát hiện API Key, bí mật, mẫu vượt rào chính sách hoặc từ cấm trước khi rời máy tới server Anthropic / Google.
           </p>
           <div class="form-row">
+            <label class="inline-chk"><input id="chkMasterShield" type="checkbox" checked /> <strong>BẬT toàn bộ KenShield Defender</strong> (tắt để tạm cho qua mọi hook)</label>
+          </div>
+          <div class="form-row">
             <label>Mức lọc:
               <select id="selFilterMode" class="field-select">
                 <option value="standard">Standard (Chặn đỏ · Cảnh báo vàng)</option>
@@ -447,6 +525,76 @@
             <label class="inline-chk"><input id="chkBlockAupHard" type="checkbox" checked /> Chặn vi phạm AUP cứng</label>
             <label class="inline-chk"><input id="chkWarnSensitive" type="checkbox" checked /> Cảnh báo ngữ cảnh nhạy cảm</label>
             <label class="inline-chk"><input id="chkWarnInjection" type="checkbox" checked /> Cảnh báo Prompt Injection</label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkBloatShield" type="checkbox" checked /> <strong>Bloat Shield</strong> (giới hạn <code>read_file</code>)</label>
+            <label>Ngưỡng (KB):
+              <input id="inpBloatKb" class="field-input field-num" type="number" min="16" max="2048" step="16" value="80" />
+            </label>
+            <label>Dòng file:
+              <input id="inpBloatMaxLines" class="field-input field-num" type="number" min="50" max="4000" step="50" value="450" />
+            </label>
+            <label class="inline-chk"><input id="chkBloatCmdShield" type="checkbox" checked /> Giới hạn <code>run_command</code></label>
+            <label>Dòng lệnh:
+              <input id="inpBloatCmdLines" class="field-input field-num" type="number" min="40" max="1000" step="20" value="160" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkColdCacheGuard" type="checkbox" checked /> <strong>Cold-Cache Guard</strong> (phanh khi TTL=00:00, bỏ qua bằng <code>!go</code>)</label>
+            <label>Ngưỡng (tok):
+              <input id="inpColdCacheTokens" class="field-input field-num" type="number" min="20000" max="1000000" step="10000" value="80000" />
+            </label>
+            <label>Phiên tự trị (/goal, /swarm, Worker):
+              <select id="selColdCacheAutonomousPolicy" class="field-select">
+                <option value="warn_only">Chỉ cảnh báo (warn_only)</option>
+                <option value="bypass">Cho qua im lặng (bypass)</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkPreSwarmHygiene" type="checkbox" checked /> <strong>Pre-Swarm Hygiene Gate</strong> (nhắc Handoff trước khi chạy <code>/swarm</code> trên phiên nặng)</label>
+            <label>Ngưỡng (tok):
+              <input id="inpPreSwarmHygieneTokens" class="field-input field-num" type="number" min="20000" max="1000000" step="10000" value="60000" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkDoomLoop" type="checkbox" checked /> <strong>Doom-Loop Breaker</strong> (phanh khi lỗi liên tiếp)</label>
+            <label>Số lỗi:
+              <input id="inpDoomLoopThreshold" class="field-input field-num" type="number" min="2" max="10" step="1" value="3" />
+            </label>
+            <label class="inline-chk"><input id="chkPostTurnSummary" type="checkbox" checked /> Chốt sổ 0-token trong chat (khi rớt/bloat)</label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkCmdDiet" type="checkbox" checked /> <strong>Output Diet</strong> (nén log <code>pytest/npm/cargo/pio</code>)</label>
+            <label>Tối đa dòng:
+              <input id="inpCmdDietLines" class="field-input field-num" type="number" min="30" max="500" step="10" value="120" />
+            </label>
+            <label class="inline-chk"><input id="chkDupReadGuard" type="checkbox" checked /> <strong>Duplicate-Read Guard</strong> (chặn đọc lặp)</label>
+            <label>Cửa sổ (s):
+              <input id="inpDupReadWindow" class="field-input field-num" type="number" min="60" max="7200" step="60" value="600" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkTaskSpendCap" type="checkbox" checked /> <strong>Task Spend Cap</strong> (phanh hạn mức lượt — tự miễn khi chạy <code>/goal</code>)</label>
+            <label>Max tools:
+              <input id="inpTaskMaxTools" class="field-input field-num" type="number" min="5" max="200" step="5" value="25" />
+            </label>
+            <label>Max Fresh (tok):
+              <input id="inpTaskMaxFresh" class="field-input field-num" type="number" min="20000" max="2000000" step="20000" value="180000" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkSessionSkeleton" type="checkbox" checked /> <strong>SessionStart Skeleton</strong> (nạp sơ đồ repo 1 lần)</label>
+            <label class="inline-chk"><input id="chkStopVerifyGate" type="checkbox" checked /> <strong>Stop Verify Gate</strong> (kiểm chứng sau sửa code)</label>
+            <label class="inline-chk"><input id="chkStopVerifyStrict" type="checkbox" /> Ép chạy tiếp 1 lần nếu chưa test</label>
+          </div>
+          <div class="form-row">
+            <span id="bloatShieldBadge" class="meta-mono text-cyan">Chặn Bloat: 0</span>
+            <span id="coldCacheBadge" class="meta-mono text-yellow">Cứu Cây vàng: 0</span>
+            <span id="doomLoopBadge" class="meta-mono text-red">Phanh vòng lặp: 0</span>
+            <span id="dupReadBadge" class="meta-mono text-green">Chặn đọc lặp: 0</span>
+            <span id="cmdDietBadge" class="meta-mono text-cyan">Output Diet: 0</span>
+            <span id="spendCapBadge" class="meta-mono text-yellow">Spend Cap: 0</span>
           </div>
           <div class="filter-terms-grid">
             <label>Từ khóa CHẶN riêng (mỗi dòng 1 từ):
@@ -504,6 +652,51 @@
             <button id="btnClearFilterLogs" class="btn-link" type="button">Xóa nhật ký</button>
           </div>
           <div id="filterEventsTableWrap" class="table-wrap"></div>
+        </article>
+      </div>
+    </main>
+
+    <!-- TAB 6: PROMPT LAB (Zero-Token Prompt Compiler) -->
+    <main id="tab-promptlab" class="tab-panel">
+      <div class="kpi-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Soạn &amp; Biên dịch Prompt Tối ưu Token (0-LLM Local)</span>
+            <span id="promptLabWsPill" class="meta-mono">--</span>
+          </div>
+          <p class="panel-desc">
+            Gõ ý định ngắn gọn. KenShield tự động gắn nhánh Git, tệp/symbol đang chạm, lọc bí mật DLP, thêm chỉ thị Output Diet và ước lượng Fresh Input trước khi gửi.
+          </p>
+          <textarea id="txtPromptDraft" class="field-textarea sandbox-input" rows="5" placeholder="VD: Sửa lỗi rớt cache ở hàm tick_once và chạy lại unit test..."></textarea>
+          <div class="form-row">
+            <label>Chế độ Output Diet:
+              <select id="selDietMode" class="field-select">
+                <option value="diff_only">Chỉ Diff &amp; Verify (Ưu tiên code_outline/read_symbol)</option>
+                <option value="concise">Gọn trực diện (Chống văn mẫu)</option>
+                <option value="plan_first">Lập kế hoạch ngắn trước khi sửa</option>
+                <option value="verify_strict">Strict Verify (Bắt buộc chạy test PASS)</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="inline-chk"><input id="chkCompileGit" type="checkbox" checked /> Đính kèm Git Branch &amp; Dirty Files</label>
+            <label class="inline-chk"><input id="chkCompileSymbols" type="checkbox" checked /> Đính kèm Symbols đang chạm (AST)</label>
+          </div>
+          <div class="btn-row">
+            <button id="btnCompilePrompt" class="btn btn-primary" type="button">Biên dịch &amp; Dự báo Token</button>
+            <button id="btnSendCompiledCurrent" class="btn btn-primary hidden" type="button">Gửi vào phiên này</button>
+            <button id="btnSendCompiledNew" class="btn btn-ghost hidden" type="button">Gửi sang phiên mới</button>
+            <button id="btnCopyCompiled" class="btn btn-ghost" type="button">Copy Prompt</button>
+          </div>
+          <div id="promptCostBanner" class="feedback-box hidden"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Prompt Đã Biên dịch (Có thể sửa tay trước khi gửi)</span>
+            <span id="compiledTokPill" class="meta-mono">0 tok</span>
+          </div>
+          <textarea id="txtCompiledPrompt" class="field-textarea sandbox-input" rows="13" placeholder="Bấm 'Biên dịch & Dự báo Token' để sinh prompt tối ưu..."></textarea>
         </article>
       </div>
     </main>

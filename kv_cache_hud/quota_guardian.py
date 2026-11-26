@@ -1,12 +1,85 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
 from .config import HudSettings
-from .step_fsm import PHASE_THINKING, PHASE_UPLOAD_TTFB
+from .step_fsm import PHASE_THINKING, PHASE_TOOL, PHASE_UPLOAD_TTFB
 from .transcript_watcher import SessionLedger
+
+_SWARM_TOOL_NAMES = {
+    "swarm",
+    "swarm_wait",
+    "read_board",
+    "post_message",
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+    "send_message",
+}
+
+
+def _ledger_has_swarm_tools(ledger: SessionLedger) -> bool:
+    for t in ledger.pending_tools:
+        if str(t or "").strip().lower() in _SWARM_TOOL_NAMES:
+            return True
+    for act in ledger.recent_actions:
+        if isinstance(act, dict) and str(act.get("tool") or "").strip().lower() in _SWARM_TOOL_NAMES:
+            return True
+    for st in ledger.steps:
+        for t in st.tool_calls:
+            if str(t or "").strip().lower() in _SWARM_TOOL_NAMES:
+                return True
+    return False
+
+
+def _is_session_alert_suppressed(
+    ledger: SessionLedger,
+    fsm_out: Optional[Dict[str, object]] = None,
+    active_children_count: int = 0,
+) -> bool:
+    phase = str((fsm_out or {}).get("phase", ""))
+    if phase in (PHASE_UPLOAD_TTFB, PHASE_THINKING, PHASE_TOOL):
+        return True
+    if ledger.pending_hint in ("WAITING_TPU", "TOOL_LOCAL"):
+        return True
+    if int(ledger.nesting_depth) > 0 or bool(ledger.parent_session_id):
+        return True
+    if active_children_count > 0:
+        return True
+    if ledger.not_fully_idle and _ledger_has_swarm_tools(ledger):
+        return True
+    return False
+
+
+def play_os_alert_sound(level: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winsound
+    except ImportError:
+        return False
+
+    patterns = {
+        "INFO": ((660, 120),),
+        "WARNING": ((880, 150), (1046, 180)),
+        "CRITICAL": ((520, 220), (440, 220), (392, 260)),
+        "TEST": ((784, 110), (1046, 160)),
+    }
+    tones = patterns.get(level, ((784, 120),))
+
+    def _worker() -> None:
+        for freq, dur in tones:
+            try:
+                winsound.Beep(freq, dur)
+            except RuntimeError:
+                break
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True
 
 
 def classify_cache_miss(
@@ -118,6 +191,8 @@ class QuotaGuardian:
         settings: HudSettings,
         allow_expired_alert: bool,
         alias: str = "",
+        fsm_out: Optional[Dict[str, object]] = None,
+        active_children_count: int = 0,
     ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
         last_step = ledger.steps[-1] if ledger.steps else None
         current_context = last_step.context_tokens if last_step else 0
@@ -143,6 +218,9 @@ class QuotaGuardian:
         self._evict_if_needed()
         if ttl > 0.0:
             self._seen_warm_cycles.add(cycle_key)
+
+        if _is_session_alert_suppressed(ledger, fsm_out=fsm_out, active_children_count=active_children_count):
+            return guard_active, guard_reason, None
 
         fired = self._alerted_milestones.setdefault(cycle_key, set())
         session_title = alias or ledger.title or ledger.agent_name or ledger.session_id[:12]
@@ -194,6 +272,8 @@ class QuotaGuardian:
             self._recent_alerts.pop(0)
         if self.enable_os_toast and settings.toast_enabled and milestone in (30, 0):
             send_windows_toast(title, msg)
+        if self.enable_os_toast and settings.sound_enabled and milestone in (90, 30, 0):
+            play_os_alert_sound(level)
         return guard_active, guard_reason, triggered_alert
 
     def evaluate(
@@ -222,6 +302,8 @@ class QuotaGuardian:
                 ttl=ttl,
                 settings=settings,
                 allow_expired_alert=True,
+                fsm_out=fsm_out,
+                active_children_count=0,
             )
 
         return {
@@ -264,6 +346,21 @@ class QuotaGuardian:
         at_risk_context = 0
         active_guard_reason = f"Chờ ngưỡng {settings.auto_guard_tokens // 1000}k token"
 
+        active_children_by_parent: Dict[str, int] = {}
+        for child in sessions.values():
+            pid = child.parent_session_id
+            if not pid:
+                continue
+            c_phase = str(fsm_by_sid.get(child.session_id, {}).get("phase", ""))
+            child_active = bool(
+                child.is_running
+                or child.not_fully_idle
+                or child.pending_hint in ("WAITING_TPU", "TOOL_LOCAL")
+                or c_phase in (PHASE_UPLOAD_TTFB, PHASE_THINKING, PHASE_TOOL)
+            )
+            if child_active:
+                active_children_by_parent[pid] = active_children_by_parent.get(pid, 0) + 1
+
         for ledger in ordered:
             f_out = fsm_by_sid.get(ledger.session_id, {})
             ttl = float(f_out.get("ttl_remaining_s", 0.0))
@@ -282,6 +379,8 @@ class QuotaGuardian:
                 settings=settings,
                 allow_expired_alert=allow_expired,
                 alias=aliases.get(ledger.session_id, ""),
+                fsm_out=f_out,
+                active_children_count=active_children_by_parent.get(ledger.session_id, 0),
             )
             if g_active:
                 any_guard_active = True
@@ -329,12 +428,15 @@ class QuotaGuardian:
             "message": "Cảnh báo âm thanh Web Audio và Windows Toast đang hoạt động bình thường.",
         }
         toast_sent = False
+        sound_played = False
         if self.enable_os_toast and settings.toast_enabled:
             toast_sent = send_windows_toast(alert["title"], alert["message"])
+        if self.enable_os_toast and settings.sound_enabled:
+            sound_played = play_os_alert_sound("TEST")
         self._recent_alerts.append(alert)
         if len(self._recent_alerts) > 20:
             self._recent_alerts.pop(0)
-        return {"alert": alert, "toast_dispatched": toast_sent}
+        return {"alert": alert, "toast_dispatched": toast_sent, "sound_played": sound_played}
 
 
 @dataclass

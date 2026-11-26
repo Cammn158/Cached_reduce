@@ -99,6 +99,7 @@ def _summarize_tool_actions(tool_calls: Any, ts: float, step_index: int) -> List
                 "tool": name,
                 "verb": verb,
                 "target": target,
+                "file_path": path_val,
             }
         )
     return actions

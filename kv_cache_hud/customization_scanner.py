@@ -8,10 +8,16 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import project_root_dir
+from .config import default_antigravity_dir, project_root_dir
 
 HUD_HOOK_KEY = "kv-cache-hud-guard"
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+_VOLATILE_RULE_RE = re.compile(
+    r"(?:\{\{\s*(?:date|time|now|timestamp|uuid|random)\s*\}\}|"
+    r"\b(?:current_time|datetime\.now|Date\.now\(\))\b|"
+    r"\b20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})",
+    re.IGNORECASE,
+)
 
 
 def default_gemini_config_dir() -> Path:
@@ -62,8 +68,9 @@ def _scan_rule_file(path: Path, scope: str, default_trigger: str = "always_on") 
         raw = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
-    meta, _ = _parse_frontmatter(raw)
+    meta, body = _parse_frontmatter(raw)
     trigger = (meta.get("trigger") or default_trigger).strip()
+    volatile_match = _VOLATILE_RULE_RE.search(body)
     return {
         "name": path.name,
         "path": str(path),
@@ -73,6 +80,8 @@ def _scan_rule_file(path: Path, scope: str, default_trigger: str = "always_on") 
         "est_tokens": _estimate_tokens(raw),
         "bytes": len(raw.encode("utf-8", errors="ignore")),
         "description": meta.get("description", "")[:160],
+        "volatile_prefix_risk": bool(volatile_match),
+        "volatile_excerpt": volatile_match.group(0)[:48] if volatile_match else "",
     }
 
 
@@ -129,11 +138,81 @@ def _read_hooks_file(path: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     return raw, summary
 
 
+def _read_mcp_server_names(path: Path) -> List[str]:
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    servers = raw.get("mcpServers") if isinstance(raw.get("mcpServers"), dict) else raw
+    if not isinstance(servers, dict):
+        return []
+    return sorted(str(k) for k in servers.keys())
+
+
+def _audit_mcp_schemas(
+    agy_dir: Path,
+    configured_servers: List[str],
+) -> Tuple[List[Dict[str, Any]], int]:
+    breakdown: List[Dict[str, Any]] = []
+    measured_names: set[str] = set()
+    mcp_dir = agy_dir / "mcp"
+    if mcp_dir.is_dir():
+        for child in sorted(mcp_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            tool_files = sorted(child.glob("*.json"))
+            total_bytes = 0
+            for tf in tool_files:
+                try:
+                    total_bytes += tf.stat().st_size
+                except OSError:
+                    continue
+            instr_file = child / "instructions.md"
+            if instr_file.is_file():
+                try:
+                    total_bytes += instr_file.stat().st_size
+                except OSError:
+                    pass
+            est_toks = max(1, total_bytes // 4) if total_bytes > 0 else 0
+            measured_names.add(child.name.lower())
+            breakdown.append(
+                {
+                    "server": child.name,
+                    "tool_count": len(tool_files),
+                    "est_tokens": est_toks,
+                    "source": "measured",
+                }
+            )
+
+    for srv in configured_servers:
+        low = srv.lower()
+        if low in measured_names or any(m.endswith(f"_{low}") or m == low for m in measured_names):
+            continue
+        breakdown.append(
+            {
+                "server": srv,
+                "tool_count": 0,
+                "est_tokens": 350,
+                "source": "estimated",
+            }
+        )
+
+    breakdown.sort(key=lambda x: (int(x["est_tokens"]), int(x["tool_count"])), reverse=True)
+    total_mcp_tokens = sum(int(item["est_tokens"]) for item in breakdown)
+    return breakdown, total_mcp_tokens
+
+
 def scan_customizations(
     workspace_path: Optional[Path] = None,
     config_dir: Optional[Path] = None,
+    antigravity_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     cfg_dir = config_dir or default_gemini_config_dir()
+    agy_dir = antigravity_dir or default_antigravity_dir()
     rules: List[Dict[str, Any]] = []
     skills: List[Dict[str, Any]] = []
     hooks_list: List[Dict[str, Any]] = []
@@ -148,16 +227,20 @@ def scan_customizations(
     global_hooks_raw, global_hooks = _read_hooks_file(global_hooks_path)
     hooks_list.extend(global_hooks)
 
-    mcp_path = cfg_dir / "mcp_config.json"
-    if mcp_path.is_file():
-        try:
-            mcp_raw = json.loads(mcp_path.read_text(encoding="utf-8"))
-            if isinstance(mcp_raw, dict):
-                servers = mcp_raw.get("mcpServers") if isinstance(mcp_raw.get("mcpServers"), dict) else mcp_raw
-                if isinstance(servers, dict):
-                    mcp_servers = sorted(str(k) for k in servers.keys())
-        except (OSError, json.JSONDecodeError):
-            pass
+    mcp_servers.extend(_read_mcp_server_names(cfg_dir / "mcp_config.json"))
+
+    plugins_dir = cfg_dir / "plugins"
+    if plugins_dir.is_dir():
+        for pdir in sorted(plugins_dir.iterdir()):
+            if not pdir.is_dir():
+                continue
+            p_rule = _scan_rule_file(pdir / "rules" / "AGENTS.md", scope=f"plugin:{pdir.name}", default_trigger="always_on")
+            if p_rule:
+                rules.append(p_rule)
+            for srv_name in _read_mcp_server_names(pdir / "mcp_config.json"):
+                qualified = f"{pdir.name}_{srv_name}"
+                if qualified not in mcp_servers:
+                    mcp_servers.append(qualified)
 
     has_workspace_model_rule = False
     ws_str = ""
@@ -181,9 +264,70 @@ def scan_customizations(
             skills.extend(_scan_skills_dir(adir / "skills", scope="workspace"))
             _, ws_hooks = _read_hooks_file(adir / "hooks.json")
             hooks_list.extend(ws_hooks)
+            for srv_name in _read_mcp_server_names(adir / "mcp_config.json"):
+                if srv_name not in mcp_servers:
+                    mcp_servers.append(srv_name)
+
+    mcp_servers = sorted(set(mcp_servers))
+    mcp_breakdown, mcp_schema_tokens = _audit_mcp_schemas(agy_dir, mcp_servers)
 
     always_on_tokens = sum(r["est_tokens"] for r in rules if r["always_on"])
     skill_meta_tokens = sum(s["meta_tokens"] for s in skills)
+    total_shadow_tax = always_on_tokens + skill_meta_tokens + mcp_schema_tokens
+
+    shadow_findings: List[Dict[str, Any]] = []
+    for r in rules:
+        if r["always_on"] and int(r["est_tokens"]) >= 1200:
+            shadow_findings.append(
+                {
+                    "code": "RULE_BLOAT",
+                    "severity": "warn",
+                    "target": r["name"],
+                    "tokens": int(r["est_tokens"]),
+                    "message": (
+                        f"Rule `always_on` {r['name']} ({r['scope']}) nặng ~{r['est_tokens']:,} tok ở MỌI bước. "
+                        "Nên tách bớt sang `trigger: model_decision` hoặc SKILL.md."
+                    ),
+                }
+            )
+        if r["always_on"] and r.get("volatile_prefix_risk"):
+            shadow_findings.append(
+                {
+                    "code": "DYNAMIC_PREFIX_RISK",
+                    "severity": "high",
+                    "target": r["name"],
+                    "tokens": int(r["est_tokens"]),
+                    "message": (
+                        f"Rule {r['name']} chứa mẫu động (`{r.get('volatile_excerpt', '')}`) có nguy cơ làm vỡ KV Cache Prefix."
+                    ),
+                }
+            )
+    for item in mcp_breakdown:
+        if int(item["est_tokens"]) >= 1500 or int(item["tool_count"]) >= 10:
+            shadow_findings.append(
+                {
+                    "code": "MCP_SCHEMA_TAX",
+                    "severity": "warn",
+                    "target": str(item["server"]),
+                    "tokens": int(item["est_tokens"]),
+                    "message": (
+                        f"MCP `{item['server']}` ({item['tool_count']} tools) chiếm ~{item['est_tokens']:,} tok schema nền mỗi turn. "
+                        "Tắt nếu không dùng trong workspace này."
+                    ),
+                }
+            )
+
+    shadow_tax = {
+        "always_on_rules_tokens": always_on_tokens,
+        "skill_meta_tokens": skill_meta_tokens,
+        "mcp_schema_tokens": mcp_schema_tokens,
+        "total_shadow_tax_tokens": total_shadow_tax,
+        "tax_per_1000_steps": total_shadow_tax * 1000,
+        "mcp_breakdown": mcp_breakdown,
+        "findings": shadow_findings,
+        "high_tax_warning": total_shadow_tax > 4000,
+    }
+
     hud_hook_spec = global_hooks_raw.get(HUD_HOOK_KEY) if isinstance(global_hooks_raw, dict) else None
     hud_hook_installed = isinstance(hud_hook_spec, dict)
     hud_hook_enabled = bool(hud_hook_spec.get("enabled", True)) if hud_hook_installed else False
@@ -198,8 +342,10 @@ def scan_customizations(
         "mcp_servers": mcp_servers,
         "always_on_tokens": always_on_tokens,
         "skill_meta_tokens": skill_meta_tokens,
+        "mcp_schema_tokens": mcp_schema_tokens,
         "total_fixed_overhead_tokens": always_on_tokens + skill_meta_tokens,
-        "overhead_warning": (always_on_tokens + skill_meta_tokens) > 2500,
+        "shadow_tax": shadow_tax,
+        "overhead_warning": total_shadow_tax > 2500,
         "has_model_strategy_skill": any(s["name"] == "model-strategy" for s in skills),
         "has_workspace_model_rule": has_workspace_model_rule,
         "hud_hook": {

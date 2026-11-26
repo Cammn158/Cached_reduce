@@ -4,6 +4,10 @@ __pycache__/
 .venv/
 venv/
 hud_settings.json
+ui_mcp/node_modules/
+ui_mcp/dist/
+hud_snapshot.json
+hook_events.jsonl
 filter_rules.json
 filter_events.jsonl
 hud_launcher.log

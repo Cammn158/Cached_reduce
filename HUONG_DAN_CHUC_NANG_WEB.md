@@ -1,10 +1,11 @@
-# Hướng Dẫn & Giải Thích Chức Năng Web `Cache & Latency HUD`
+# Hướng Dẫn & Giải Thích Chức Năng Web `KenShield Defender` (`kv_cache_hud`)
 
-> [!abstract]+ Tóm tắt: Trang web này làm gì?
-> **Cache & Latency HUD** (`http://127.0.0.1:3380`) là bảng điều khiển chạy ngầm trên máy bạn để làm **3 việc cốt lõi**:
+> [!abstract]+ Tóm tắt: Trang web & Side Pane này làm gì?
+> **KenShield Defender** (chạy tại `http://127.0.0.1:3380` hoặc mở trực tiếp trong **Antigravity Side Pane / Sidebar** qua MCP App) là hệ thống giám sát và phòng vệ token chạy cục bộ trên máy bạn để làm **4 việc cốt lõi**:
 > 1. **Đọc chính xác KV Cache & Quota thực tế:** Đối chiếu trực tiếp từng bước LLM xem bao nhiêu token được đọc lại từ bộ nhớ đệm trên Google TPU (`Cache Read` — rẻ/tiết kiệm) và bao nhiêu token phải nạp mới hoàn toàn (`Fresh Input` — đốt hạn mức quota).
 > 2. **Theo dõi tiến độ từng pha của 1 Step theo thời gian thực (`10Hz / 100ms`):** Mổ xẻ rõ từng chặng `Tool Local` $\to$ `Gửi & First-Byte ACK / TTFB` $\to$ `TPU Thinking Stream` $\to$ `Đầu ra & Chốt sổ`.
-> 3. **Phòng vệ chống rớt Cache ("Cây vàng") & Kiểm soát mạng:** Đếm ngược giới hạn giữ cache `5 phút` (`TTL 300s`), chẩn đoán mạng có đang bị nghẽn ngầm hay không, và phát cảnh báo / tạo bản tóm tắt cắt lỗ (`Smart Handoff`) trước khi bạn bị mất trắng hàng trăm nghìn token.
+> 3. **Phòng vệ chống rớt Cache ("Cây vàng") & Kiểm soát mạng:** Đếm ngược giới hạn giữ cache `5 phút` (`TTL 300s`), chẩn đoán mạng có đang bị nghẽn ngầm hay không, và phát cảnh báo / tạo bản tóm tắt cắt lỗ (`Smart Handoff`) trước khi mất trắng hàng trăm nghìn token.
+> 4. **Chặn đốt token & rò rỉ bí mật chủ động (v3.0):** Nén log terminal (`Output Diet`), chặn đọc lặp file (`Duplicate-Read Guard`), giới hạn chi tiêu mỗi lượt (`Task Spend Cap`), phanh vòng lặp lỗi (`Doom-Loop Breaker`), bảo vệ luồng `/swarm` (`Swarm Shield`) và biên dịch prompt gọn nhẹ (`Prompt Lab`).
 
 ---
 
@@ -74,7 +75,7 @@ Khung này luôn nằm ở phía trên để bạn biết ngay tại giây hiệ
 
 ---
 
-## 3. Giải Thích Chi Tiết 5 Tab Chức Năng
+## 3. Giải Thích Chi Tiết 6 Tab Chức Năng
 
 ### 3.1. Tab 1 — `Tổng quan` (Bảng điều khiển chính)
 
@@ -128,12 +129,25 @@ Khung này luôn nằm ở phía trên để bạn biết ngay tại giây hiệ
    - Biểu đồ đường real-time `In (KB/s)` (xanh lá), `Out (KB/s)` (xanh lơ), `RTT (ms)` (vàng).
    - Danh sách mọi kết nối TCP `:443` của `language_server.exe` tới các IP Google Edge và danh sách các tiến trình con `Tool Local` đang chạy.
 
-### 3.5. Tab 5 — `Điều phối & Bảo vệ` (Tier Advisor, Customizations & Preflight Filter)
+### 3.5. Tab 5 — `Điều phối & Bảo vệ` (Tier Advisor, Shadow Tax, Bộ Khiên v3 & Preflight Filter)
 
-- **Cố vấn Tầng Model & Quota (`Tier Advisor`):** Đánh giá theo thời gian thực xem model hiện hành (`HEAVY` / `MID` / `LIGHT`) có đang dư tải hoặc kẹt vòng lặp sửa lỗi hay không, đồng thời xét trạng thái **KV Cache đang ấm** để chỉ gợi ý hạ tầng khi không gây mất cache oan; cung cấp sẵn mẫu lệnh `/model-strategy`, `/swarm`, `/boost`, `/goal`.
-- **Rules, Skills & Hooks Antigravity:** Quét toàn bộ cấu hình global và workspace, ước lượng số token cố định (`always_on`) bị nạp mỗi phiên, hỗ trợ tạo nhanh rule `model-strategy.md` và bật/tắt **1-click Hook Gate** (`PreInvocation` / `PreToolUse`) cũng như xuất snippet hook cho Claude Code (`UserPromptSubmit`).
-- **Bộ lọc Tiền gửi (`Preflight Filter`) & Preflight Sandbox:** Tự động phát hiện và chặn/che (redact) trước khi gửi lên server các loại bí mật (Anthropic/OpenAI/Google API Key, GitHub Token, AWS Key, Private Key PEM, Database URI, JWT), prompt injection hoặc mẫu câu vi phạm chính sách (có chế độ tự siết chặt `Auto-Strict` khi gọi model Anthropic/Claude). Hỗ trợ thêm danh sách chặn/cảnh báo/allowlist tùy chỉnh và xem **Nhật ký Chặn** an toàn (chỉ lưu đoạn đã che bí mật).
-- **Hiệu suất theo Tầng Model:** Bảng thống kê tỉ lệ Cache Hit, số lần rớt cache, Fresh Input và tốc độ trung bình (`tok/s`) theo từng model đã dùng.
+- **Cố vấn Tầng Model & Quota (`Tier Advisor`):** Đánh giá theo thời gian thực xem model hiện hành (`HEAVY` / `MID` / `LIGHT`) có đang dư tải hoặc kẹt vòng lặp sửa lỗi hay không, đồng thời xét trạng thái **KV Cache đang ấm** để chỉ gợi ý hạ tầng khi không gây mất cache oan; cung cấp sẵn nút sao chép mẫu lệnh `/model-strategy`, `/swarm`, `/boost`, `/goal`.
+- **Rules, Skills & Hooks Antigravity (`Shadow Tax Auditor`):** Quét toàn bộ cấu hình global và workspace (bao gồm Rule, Skill, Hook và Schema MCP) để đo lượng token nền cố định (`always_on` / Shadow Tax) bị nạp mỗi phiên, hỗ trợ tạo nhanh rule `model-strategy.md`, bật/tắt **1-click Hook Antigravity** (`hooks.json`) và sao chép snippet hook cho Claude Code (`UserPromptSubmit`).
+- **Bộ lọc Tiền gửi & Hệ thống Khiên Chủ động v3.0:**
+  - **Công tắc tổng `BẬT toàn bộ KenShield Defender`:** Bật/tắt nhanh toàn bộ lớp hook mà không cần gỡ cài đặt.
+  - **Lọc DLP & Chính sách (`Preflight Filter`):** Chặn/che bí mật (API Key, Token, Private Key PEM, Database URI, JWT), Prompt Injection và từ cấm trước khi rời máy; hỗ trợ chế độ `Standard` / `Strict` / `Audit Only`, tự siết `Strict` khi gọi Anthropic/Claude, cùng danh sách chặn/cảnh báo/allowlist tùy chỉnh và **Preflight Sandbox** để thử nghiệm trước.
+  - **Chống phình & chống đốt ngữ cảnh:** `Bloat Shield` (giới hạn kích thước/số dòng `read_file` và `run_command`), `Output Diet` (tự nén log `pytest`/`npm`/`cargo`/`pio` giữ lại lỗi & exit code), `Duplicate-Read Guard` (chặn đọc lặp file chưa đổi trong cửa sổ cấu hình, tự mở lại khi file bị `edit_file`/`write_file`).
+  - **Phanh kinh tế & bảo vệ vòng lặp:** `Cold-Cache Guard` (phanh trước khi gửi vào phiên ngữ cảnh lớn đã hết `TTL 5p`, cho phép vượt có chủ đích bằng `!go`, có chính sách `warn_only`/`bypass` cho phiên `/goal`, `/swarm`, Worker), `Pre-Swarm Hygiene Gate` (nhắc Handoff trước khi chạy `/swarm` trên phiên nặng), `Task Spend Cap` (giới hạn số tool call & Fresh token mỗi lượt — tự miễn khi chạy `/goal`), `Doom-Loop Breaker` (phanh khi lỗi lặp liên tiếp).
+  - **Đầu/cuối phiên:** `SessionStart Skeleton` (tiêm sơ đồ repo tĩnh 1 lần đầu phiên), `Stop Verify Gate` (kiểm chứng test/build sau khi sửa code với tùy chọn `Strict` ép chạy tiếp 1 lần nếu chưa test) và chốt sổ 0-token trong chat.
+- **Hiệu suất theo Tầng Model & Nhật ký Chặn:** Bảng thống kê tỉ lệ Cache Hit, số lần rớt cache, Fresh Input, tốc độ trung bình (`tok/s`) theo từng model và nhật ký các sự kiện chặn/cảnh báo (đã che bí mật).
+
+### 3.6. Tab 6 — `Prompt Lab` (Zero-Token Prompt Compiler)
+
+- **Biên dịch Prompt cục bộ (`0-LLM Local`):** Cho phép nhập nhanh yêu cầu nháp và tự động ghép thêm ngữ cảnh đích mà không tốn lượt gọi model phụ:
+  - **Chế độ Output Diet:** Chọn `Chỉ Diff & Verify` (`diff_only` — ưu tiên `code_outline`/`read_symbol`), `Gọn trực diện` (`concise`), `Lập kế hoạch ngắn trước khi sửa` (`plan_first`), hoặc `Strict Verify` (`verify_strict`).
+  - **Đính kèm tự động:** Tích chọn đính kèm **Git Branch & Dirty Files** và **Symbols đang chạm (AST)** của tối đa các tệp vừa thao tác.
+  - **Lọc DLP & Dự báo chi phí:** Tự động che bí mật trước khi xuất ra khung xem trước (có thể chỉnh sửa tay), đồng thời ước lượng lượng **Fresh Input** nếu gửi vào phiên hiện tại so với mở phiên mới khi cache đã nguội.
+  - **Gửi trực tiếp / Copy:** Khi mở trong **Antigravity Side Pane (MCP)**, có nút gửi thẳng vào phiên hiện tại hoặc mở sang phiên mới; ở chế độ Web độc lập dùng nút **`Copy Prompt`**.
 
 ---
 
@@ -141,7 +155,19 @@ Khung này luôn nằm ở phía trên để bạn biết ngay tại giây hiệ
 
 > [!tip]+ Cách phản ứng chuẩn theo tín hiệu HUD
 > 1. **Khi thấy đồng hồ TTL tụt xuống dưới `01:00` và có chuông nhắc:** Nếu bạn vẫn định làm tiếp trong phiên đó, hãy gửi câu lệnh kế tiếp ngay trước khi đồng hồ về `00:00` để giữ toàn bộ KV Cache cũ (chỉ tốn vài trăm đến vài nghìn Fresh token thay vì nạp lại cả trăm nghìn token).
-> 2. **Khi thấy đồng hồ đã về `00:00` (`Đã rớt`) trên phiên `> 100k` token:** Tránh gõ thêm câu hỏi ngắn lẻ tẻ (vì sẽ lập tức tạo Cây vàng nạp lại toàn bộ `100k+` token). Hãy bấm **`Copy Handoff`** trên HUD để mở một cuộc hội thoại mới tinh chỉ tốn ~`2k` token khởi tạo, hoặc dùng `/compact`.
+> 2. **Khi thấy đồng hồ đã về `00:00` (`Đã rớt`) trên phiên `> 100k` token:** Tránh gõ thêm câu hỏi ngắn lẻ tẻ (vì sẽ lập tức tạo Cây vàng nạp lại toàn bộ `100k+` token). Hãy bấm **`Copy Handoff`** trên HUD (hoặc **`Sang phiên mới`** trong Side Pane) để mở một cuộc hội thoại mới tinh chỉ tốn ~`2k` token khởi tạo, hoặc dùng `/compact`.
 > 3. **Khi khung trên cùng báo đỏ `> 90s` đang chờ Google TPU:** Nhìn dòng **`Chẩn đoán đường truyền live`** ở banner:
 >    - Nếu báo **đường truyền ổn định** (`Estab > 0`, `Retrans = 0`): Giữ nguyên, tuyệt đối **không** bấm Cancel kẻo mất oan lượng token suy luận TPU đã chạy gần xong.
 >    - Nếu báo **nghi đứt/nghẽn TCP cục bộ** (`Stalled > 0` hoặc `Retrans` tăng vọt): Nên hủy và gửi lại sớm trước khi trôi quá mốc `TTL 5 phút`.
+
+---
+
+## 5. Vận Hành Chế Độ Plugin Antigravity (`install_plugin.py` & MCP App)
+
+1. **Cài đặt & Đồng bộ Plugin:** Chạy `python install_plugin.py` (cần Node.js `18+` để `build.mjs` đóng gói `ui_mcp/dist/app.html`, hoặc truyền `--skip-ui-build` nếu đã có file bundle sẵn). Lệnh sẽ xuất `plugin.json`, `mcp_config.json`, `hooks.json`, `skills/kv-cache-ops/SKILL.md`, `rules/AGENTS.md` và mã nguồn vào `%USERPROFILE%\.gemini\config\plugins\kv-cache-hud`.
+2. **4 Công cụ MCP hiển thị cho Agent (`mcp_server.py`):**
+   - `open_hud(tab)`: Mở trực tiếp panel `KenShield Defender` trong Side Pane tại tab mong muốn.
+   - `get_cache_health(session_id, include_handoff_hint)`: Trả về chỉ số `context_tokens`, `cache_pct`, `ttl_remaining_s`, `shadow_tax_tokens`, `miss_count`, `bloat_steps` và khuyến nghị (`HEALTHY`, `KEEP_WARM_SOON`, `WATCH_BLOAT`, `HANDOFF_NOW`).
+   - `code_outline(path, max_lines)`: Lấy danh sách symbol/cấu trúc của file để định vị trước khi đọc chi tiết.
+   - `read_symbol(path, symbol_name, context_lines)`: Đọc đúng khối mã nguồn của symbol cần thiết, tránh nạp toàn bộ file lớn.
+3. **Liên thông Zero-Port IPC (`hook_ipc.py`):** Các lệnh hook (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`) giao tiếp qua file trạng thái phân mảnh theo từng `conversationId` và `hud_snapshot.json` trong thư mục dữ liệu plugin — vẫn hoạt động đầy đủ kể cả khi bạn không bật Web server cổng `3380`.

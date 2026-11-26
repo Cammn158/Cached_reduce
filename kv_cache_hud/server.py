@@ -10,8 +10,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
-from aiohttp import WSMsgType, web
+try:
+    from aiohttp import WSMsgType, web
+except ImportError:  # Allow zero-dependency MCP plugin mode without aiohttp
+    WSMsgType = None  # type: ignore[assignment]
+    web = None  # type: ignore[assignment]
 
+from .analytics import build_cost_analytics, compute_context_hygiene
 from .config import (
     DEFAULT_PORT,
     PORT_SCAN_RANGE,
@@ -26,6 +31,7 @@ from .customization_scanner import (
     write_workspace_model_strategy_rule,
 )
 from .handoff_builder import build_handoff_prompt
+from .hook_ipc import HookEventTailer, resolve_data_dir, write_hud_snapshot
 from .net_probe_win import NetProbeWin
 from .net_probe_wsl import NetProbeWsl
 from .network_tuner import (
@@ -36,11 +42,46 @@ from .network_tuner import (
 )
 from .preflight_filter import PreflightFilter
 from .process_watcher import ProcessWatcher
+from .prompt_compiler import compile_prompt
 from .quota_guardian import QuotaGuardian, SavingsTracker
-from .step_fsm import PHASE_IDLE, StepLifecycleFSM, build_latency_profile
+from .step_fsm import (
+    PHASE_IDLE,
+    PHASE_THINKING,
+    PHASE_TOOL,
+    PHASE_UPLOAD_TTFB,
+    StepLifecycleFSM,
+    build_latency_profile,
+)
 from .tier_advisor import evaluate_tier_advice
 from .transcript_watcher import SessionLedger, TranscriptWatcher
 from .tray_icon import HudTrayIcon
+
+_SWARM_TOOL_NAMES = {
+    "swarm",
+    "swarm_wait",
+    "read_board",
+    "post_message",
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+    "send_message",
+}
+
+
+def _ledger_has_swarm_tools(ledger: Optional[SessionLedger]) -> bool:
+    if ledger is None:
+        return False
+    for t in ledger.pending_tools:
+        if str(t or "").strip().lower() in _SWARM_TOOL_NAMES:
+            return True
+    for act in ledger.recent_actions:
+        if isinstance(act, dict) and str(act.get("tool") or "").strip().lower() in _SWARM_TOOL_NAMES:
+            return True
+    for st in ledger.steps:
+        for t in st.tool_calls:
+            if str(t or "").strip().lower() in _SWARM_TOOL_NAMES:
+                return True
+    return False
 
 
 class HudEngine:
@@ -49,9 +90,15 @@ class HudEngine:
         antigravity_dir: Optional[Path] = None,
         settings_path: Optional[Path] = None,
         enable_os_toast: bool = True,
+        data_dir: Optional[Path] = None,
+        plugin_mode: bool = False,
     ) -> None:
         self.agy_dir = antigravity_dir or default_antigravity_dir()
-        self.settings_path = settings_path or (project_root_dir() / "hud_settings.json")
+        self.plugin_mode = plugin_mode
+        self.data_dir = resolve_data_dir(data_dir) if (data_dir is not None or plugin_mode) else (
+            settings_path.parent if settings_path is not None else project_root_dir()
+        )
+        self.settings_path = settings_path or (self.data_dir / "hud_settings.json")
         self.settings = HudSettings.load(self.settings_path)
 
         self.transcript = TranscriptWatcher(
@@ -71,23 +118,26 @@ class HudEngine:
         )
         self.guardian = QuotaGuardian(enable_os_toast=enable_os_toast)
         self.savings = SavingsTracker(started_ts=time.time())
-        filter_base = settings_path.parent if settings_path is not None else project_root_dir()
         self.preflight = PreflightFilter(
-            config_path=filter_base / "filter_rules.json",
-            log_path=filter_base / "filter_events.jsonl",
+            config_path=self.data_dir / "filter_rules.json",
+            log_path=self.data_dir / "filter_events.jsonl",
         )
+        self.hook_tailer = HookEventTailer(self.data_dir)
         self.bound_port = DEFAULT_PORT
         self._initial_scan_done = False
 
-        self.ws_clients: Set[web.WebSocketResponse] = set()
+        self.ws_clients: Set[Any] = set()
         self.net_history: Deque[Dict[str, Any]] = deque(maxlen=80)
         self._last_transcript_poll = 0.0
         self._last_wsl_poll = 0.0
         self._last_keepalive_poll = 0.0
         self._last_custom_scan = 0.0
+        self._last_analytics_ts = 0.0
+        self._last_snapshot_write = 0.0
         self._last_broadcast = 0.0
         self._cached_wsl: Dict[str, Any] = {"distros": [], "sockets": [], "distro_running": False}
         self._cached_customizations: Dict[str, Any] = {}
+        self._cached_analytics: Dict[str, Any] = {}
         self._cached_keepalive: Dict[str, Any] = {
             "windows": read_windows_keepalive(),
             "wsl": {"running": False, "keepalive_s": None, "label": "Chưa kiểm tra"},
@@ -95,12 +145,45 @@ class HudEngine:
         self._latest_state: Dict[str, Any] = {}
         self._running = False
 
+    def _resolve_top_level_parent(self, cand: SessionLedger) -> SessionLedger:
+        visited: Set[str] = {cand.session_id}
+        while cand.parent_session_id:
+            parent = self.transcript.sessions.get(cand.parent_session_id)
+            if parent is None or parent.session_id in visited:
+                break
+            visited.add(parent.session_id)
+            cand = parent
+        return cand
+
     def _active_ledger(self) -> Optional[SessionLedger]:
+        if self.settings.view_scope == "workspace" and self.settings.selected_workspace:
+            target_ws = self.settings.selected_workspace
+            ws_matches = [s for s in self.transcript.sessions.values() if s.project_name == target_ws]
+            if ws_matches:
+                pinned = self.transcript.sessions.get(self.settings.pinned_session_id)
+                if not self.settings.auto_follow and pinned is not None and pinned.project_name == target_ws:
+                    return pinned
+                ws_matches.sort(
+                    key=lambda s: (not (bool(s.parent_session_id) or int(s.nesting_depth) > 0), bool(s.is_running), float(s.file_mtime)),
+                    reverse=True,
+                )
+                return ws_matches[0]
+
+        if (
+            self.settings.auto_follow
+            and self.hook_tailer.last_active_conv_id
+            and (time.time() - self.hook_tailer.last_active_conv_ts) <= 15.0
+            and self.hook_tailer.last_active_conv_id in self.transcript.sessions
+        ):
+            return self._resolve_top_level_parent(self.transcript.sessions[self.hook_tailer.last_active_conv_id])
         sid = self.transcript.pick_active_session_id(
             self.settings.auto_follow,
             self.settings.pinned_session_id,
         )
-        return self.transcript.sessions.get(sid) if sid else None
+        picked = self.transcript.sessions.get(sid) if sid else None
+        if picked is not None and self.settings.auto_follow:
+            return self._resolve_top_level_parent(picked)
+        return picked
 
     def refresh_keepalive_cache(self) -> Dict[str, Any]:
         win_ka = read_windows_keepalive()
@@ -125,7 +208,7 @@ class HudEngine:
 
     def refresh_customizations(self, ledger: Optional[SessionLedger] = None) -> Dict[str, Any]:
         ws_path = self._resolve_active_workspace_path(ledger or self._active_ledger())
-        self._cached_customizations = scan_customizations(workspace_path=ws_path)
+        self._cached_customizations = scan_customizations(workspace_path=ws_path, antigravity_dir=self.agy_dir)
         self._last_custom_scan = time.time()
         return self._cached_customizations
 
@@ -133,7 +216,9 @@ class HudEngine:
         self,
         ledger: SessionLedger,
         fsm_by_sid: Dict[str, Dict[str, object]],
+        now: Optional[float] = None,
     ) -> Dict[str, Any]:
+        ts_now = now if now is not None else time.time()
         alias = self.settings.session_aliases.get(ledger.session_id, "")
         tag = self.settings.session_tags.get(ledger.session_id, "")
         base = ledger.summary_dict(alias=alias, tag=tag)
@@ -151,6 +236,26 @@ class HudEngine:
                 rollup_out += child.total_output
                 rollup_steps += len(child.steps)
 
+        direct_children = [
+            c for c in self.transcript.sessions.values()
+            if c.parent_session_id == ledger.session_id
+        ]
+        total_children_count = len(direct_children)
+        active_children_count = 0
+        for child in direct_children:
+            c_phase = str(fsm_by_sid.get(child.session_id, {}).get("phase", ""))
+            if (
+                child.is_running
+                or child.not_fully_idle
+                or child.pending_hint in ("WAITING_TPU", "TOOL_LOCAL")
+                or c_phase in (PHASE_UPLOAD_TTFB, PHASE_THINKING, PHASE_TOOL)
+            ):
+                active_children_count += 1
+
+        has_swarm_tools = _ledger_has_swarm_tools(ledger)
+        is_swarm_coordinator = bool(has_swarm_tools or total_children_count > 0)
+        is_worker = bool(int(ledger.nesting_depth) > 0 or bool(ledger.parent_session_id))
+
         base.update(
             {
                 "phase": str(f_out.get("phase", PHASE_IDLE)),
@@ -165,6 +270,12 @@ class HudEngine:
                 "rollup_fresh_input": rollup_fresh,
                 "rollup_output": rollup_out,
                 "rollup_steps": rollup_steps,
+                "has_swarm_tools": has_swarm_tools,
+                "is_swarm_coordinator": is_swarm_coordinator,
+                "is_worker": is_worker,
+                "active_children_count": active_children_count,
+                "total_children_count": total_children_count,
+                "swarm_total_fresh": rollup_fresh,
             }
         )
         return base
@@ -418,12 +529,30 @@ class HudEngine:
             self._last_keepalive_poll = now
             self.refresh_keepalive_cache()
 
+        self.hook_tailer.poll(now)
+        for sid, ws_path in self.hook_tailer.workspace_by_sid.items():
+            s_led = self.transcript.sessions.get(sid)
+            if s_led is not None and (not s_led.workspace_path or s_led.project_name == "Chưa gắn dự án"):
+                s_led.workspace_path = ws_path
+                parts = [p for p in ws_path.replace("\\", "/").split("/") if p]
+                if parts:
+                    s_led.project_name = parts[-1]
         ledger = self._active_ledger()
         active_sid = ledger.session_id if ledger else ""
         if force_all or not self._cached_customizations or (now - self._last_custom_scan) >= 10.0:
             self.refresh_customizations(ledger)
+        hook_signals_by_sid = {
+            sid: self.hook_tailer.signals_for_session(sid)
+            for sid in self.transcript.sessions.keys()
+        }
         fsm_by_sid = self.fsm.update_all(
-            now, self.transcript.sessions, updated_steps, net_snap, proc_info, active_sid
+            now,
+            self.transcript.sessions,
+            updated_steps,
+            net_snap,
+            proc_info,
+            active_sid,
+            hook_signals_by_sid=hook_signals_by_sid,
         )
         fsm_out = fsm_by_sid.get(active_sid) if active_sid else self.fsm._empty_output(net_snap)
         tier_advice = evaluate_tier_advice(
@@ -457,17 +586,27 @@ class HudEngine:
             key=lambda x: x.file_mtime,
             reverse=True,
         )
-        sessions_list = [self._enrich_session_summary(s, fsm_by_sid) for s in ordered_ledgers]
+        sessions_list = [self._enrich_session_summary(s, fsm_by_sid, now=now) for s in ordered_ledgers]
 
-        live_sessions = [
-            s
-            for s in sessions_list
-            if s["is_running"] or s["ttl_remaining_s"] > 0.0 or (now - float(s["file_mtime"])) <= 7200.0
-        ]
+        if self.settings.view_scope == "workspace":
+            target_ws = self.settings.selected_workspace or (ledger.project_name if ledger else "")
+            ws_sessions = [s for s in sessions_list if s.get("project_name") == target_ws] if target_ws else sessions_list
+            live_sessions = list(ws_sessions)
+        else:
+            live_sessions = [
+                s
+                for s in sessions_list
+                if s["is_running"] or s["ttl_remaining_s"] > 0.0 or (now - float(s["file_mtime"])) <= 7200.0
+            ]
         if not live_sessions and sessions_list:
             live_sessions = [sessions_list[0]]
         live_sessions.sort(
-            key=lambda s: (bool(s["is_running"]), float(s["ttl_remaining_s"]) > 0.0, float(s["file_mtime"])),
+            key=lambda s: (
+                not bool(s.get("is_worker", False)),
+                bool(s["is_running"]),
+                float(s["ttl_remaining_s"]) > 0.0,
+                float(s["file_mtime"]),
+            ),
             reverse=True,
         )
 
@@ -504,8 +643,21 @@ class HudEngine:
             str(f.get("phase", PHASE_IDLE)) != PHASE_IDLE for f in fsm_by_sid.values()
         )
 
+        if force_all or not self._cached_analytics or (now - self._last_analytics_ts) >= 5.0:
+            self._last_analytics_ts = now
+            self._cached_analytics = build_cost_analytics(self.transcript.sessions.values(), now=now, days=7)
+
+        active_doom = sum(1 for e in self.hook_tailer.doom_loop_breaks if e.get("conversation_id") == active_sid)
+        active_dup = sum(1 for e in self.hook_tailer.dup_read_blocks if e.get("conversation_id") == active_sid)
+        context_hygiene = compute_context_hygiene(
+            ledger,
+            doom_loop_breaks=active_doom,
+            dup_read_blocks=active_dup,
+        )
+
         state = {
             "server_ts": now,
+            "plugin_mode": self.plugin_mode,
             "settings": {
                 "auto_follow": self.settings.auto_follow,
                 "pinned_session_id": self.settings.pinned_session_id,
@@ -541,15 +693,78 @@ class HudEngine:
             "process": proc_info,
             "net_history": list(self.net_history),
             "tier_advisor": tier_advice,
+            "context_hygiene": context_hygiene,
             "customizations": self._cached_customizations,
+            "analytics": self._cached_analytics,
             "preflight": {
                 "config": asdict(self.preflight.config),
                 "recent_events": self.preflight.recent_events(limit=25),
+                "bloat_shield_count": len(self.hook_tailer.bloat_shield_events),
+                "bloat_shield_recent": list(self.hook_tailer.bloat_shield_events[-10:]),
+                "cold_cache_blocks_count": len(self.hook_tailer.cold_cache_blocks),
+                "pre_swarm_hygiene_blocks_count": len(self.hook_tailer.pre_swarm_blocks),
+                "doom_loop_breaks_count": len(self.hook_tailer.doom_loop_breaks),
+                "dup_read_blocks_count": len(self.hook_tailer.dup_read_blocks),
+                "dup_read_saved_tokens": self.hook_tailer.dup_read_saved_tokens,
+                "spend_cap_hits_count": len(self.hook_tailer.spend_cap_hits),
+                "cmd_diet_count": len(self.hook_tailer.cmd_diet_events),
+                "cmd_diet_saved_tokens": self.hook_tailer.cmd_diet_saved_tokens,
+                "unverified_edit_stops_count": len(self.hook_tailer.unverified_edit_stops),
             },
         }
         self._latest_state = state
+        if force_all or (now - self._last_snapshot_write) >= 1.0:
+            self._last_snapshot_write = now
+            snap_sessions: Dict[str, Any] = {}
+            for s in sessions_list[:30]:
+                sid_key = s["session_id"]
+                s_led = self.transcript.sessions.get(sid_key)
+                last_st = s_led.steps[-1] if (s_led and s_led.steps) else None
+                snap_sessions[sid_key] = {
+                    "title": s["title"],
+                    "model": s["current_model"],
+                    "current_context": s["current_context"],
+                    "total_fresh_input": s_led.total_fresh_input if s_led else int(s.get("total_fresh_input", 0)),
+                    "ttl_remaining_s": s["ttl_remaining_s"],
+                    "last_touch_ts": s_led.last_touch_ts if s_led else 0.0,
+                    "cache_pct": s["cache_pct"],
+                    "last_step_index": last_st.step_index if last_st else 0,
+                    "last_step_fresh": last_st.input_tokens if last_st else 0,
+                    "last_step_delta": last_st.delta_context if last_st else 0,
+                    "last_step_miss": bool(last_st.is_cache_miss) if last_st else False,
+                    "last_step_bloat": bool(last_st.is_bloat) if last_st else False,
+                    "last_miss_reason": last_st.miss_reason if last_st else "",
+                    "parent_session_id": s_led.parent_session_id if s_led else "",
+                    "nesting_depth": int(s_led.nesting_depth) if s_led else 0,
+                    "agent_name": s_led.agent_name if s_led else "",
+                    "is_running": bool(s_led.is_running) if s_led else False,
+                    "not_fully_idle": bool(s_led.not_fully_idle) if s_led else False,
+                    "pending_hint": s_led.pending_hint if s_led else "IDLE",
+                    "has_swarm_tools": bool(s.get("has_swarm_tools", False)),
+                    "active_children_count": int(s.get("active_children_count", 0)),
+                    "total_children_count": int(s.get("total_children_count", 0)),
+                }
+            write_hud_snapshot(
+                self.data_dir,
+                {
+                    "ts": now,
+                    "ttl_seconds": self.settings.ttl_seconds,
+                    "active_session_id": active_sid,
+                    "tier_inline_hint": str(tier_advice.get("inline_hint") or ""),
+                    "sessions": snap_sessions,
+                },
+            )
         has_urgent = bool(updated_steps or any_running_phase or guard_out.get("triggered_alert"))
         return state, has_urgent
+
+    def build_miss_reasons_summary(self) -> Dict[str, int]:
+        miss_reasons: Dict[str, int] = {}
+        for ledger in self.transcript.sessions.values():
+            for st in ledger.steps:
+                if st.is_cache_miss:
+                    r = st.miss_reason or "UNKNOWN"
+                    miss_reasons[r] = miss_reasons.get(r, 0) + 1
+        return miss_reasons
 
     async def loop(self) -> None:
         self._running = True
@@ -856,6 +1071,34 @@ def build_app(
         engine.tick_once(force_all=False)
         return web.json_response({"ok": True})
 
+    async def handle_compile_prompt(request: web.Request) -> web.Response:
+        data = await request.json()
+        if not isinstance(data, dict):
+            data = {}
+        sid = str(data.get("session_id") or "").strip()
+        ledger = engine.transcript.sessions.get(sid) if sid else engine._active_ledger()
+        state = engine._latest_state or {}
+        fsm_ttl = float((state.get("fsm") or {}).get("ttl_remaining_s", 0.0))
+        if ledger is not None:
+            s_row = next((s for s in (state.get("sessions") or []) if s.get("session_id") == ledger.session_id), None)
+            if s_row is not None:
+                fsm_ttl = float(s_row.get("ttl_remaining_s", fsm_ttl))
+        raw_targets = data.get("target_files")
+        tfiles = [str(x) for x in raw_targets] if isinstance(raw_targets, list) else None
+        res = compile_prompt(
+            draft=str(data.get("draft") or ""),
+            preflight=engine.preflight,
+            ledger=ledger,
+            workspace_path=str(data.get("workspace_path") or ""),
+            model_name=str(data.get("model_name") or ""),
+            ttl_remaining_s=fsm_ttl,
+            attach_git_status=bool(data.get("attach_git_status", True)),
+            attach_symbols=bool(data.get("attach_symbols", True)),
+            diet_mode=str(data.get("diet_mode") or "diff_only"),
+            target_files=tfiles,
+        )
+        return web.json_response(res)
+
     async def handle_customizations(_request: web.Request) -> web.Response:
         custom = engine.refresh_customizations()
         return web.json_response({"ok": True, "customizations": custom})
@@ -949,6 +1192,7 @@ def build_app(
     app.router.add_post("/api/keepalive/enable", handle_keepalive_enable)
     app.router.add_post("/api/keepalive/restore", handle_keepalive_restore)
     app.router.add_post("/api/preflight_check", handle_preflight_check)
+    app.router.add_post("/api/compile_prompt", handle_compile_prompt)
     app.router.add_get("/api/filter_rules", handle_get_filter_rules)
     app.router.add_post("/api/filter_rules", handle_save_filter_rules)
     app.router.add_post("/api/filter_events/clear", handle_clear_filter_events)

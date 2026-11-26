@@ -5,11 +5,14 @@ import os
 import re
 import time
 import unicodedata
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .cmd_filter import build_wrapped_command, is_noisy_command
 from .config import project_root_dir
+from .customization_scanner import resolve_console_python
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 
@@ -117,14 +120,50 @@ def is_anthropic_model(model_name: str) -> bool:
     return any(tok in low for tok in ("claude", "anthropic", "sonnet", "opus", "haiku"))
 
 
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            return int(float(val))
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+
 @dataclass
 class FilterConfig:
+    master_enabled: bool = True
     mode: str = "standard"  # standard | strict | audit
     auto_strict_anthropic: bool = True
     block_secrets: bool = True
     block_aup_hard: bool = True
     warn_sensitive_context: bool = True
     warn_prompt_injection: bool = True
+    bloat_shield_enabled: bool = True
+    bloat_read_max_lines: int = 450
+    bloat_file_kb_threshold: int = 80
+    bloat_cmd_shield_enabled: bool = True
+    bloat_cmd_max_lines: int = 160
+    cmd_diet_enabled: bool = True
+    cmd_diet_max_lines: int = 120
+    dup_read_guard_enabled: bool = True
+    dup_read_window_s: int = 600
+    task_spend_cap_enabled: bool = True
+    task_max_tool_calls: int = 25
+    task_max_fresh_tokens: int = 180000
+    session_skeleton_enabled: bool = True
+    stop_verify_gate_enabled: bool = True
+    stop_verify_strict_continue: bool = False
+    cold_cache_guard_enabled: bool = True
+    cold_cache_min_tokens: int = 80000
+    cold_cache_autonomous_policy: str = "warn_only"  # warn_only | bypass
+    pre_swarm_hygiene_enabled: bool = True
+    pre_swarm_hygiene_tokens: int = 60000
+    doom_loop_enabled: bool = True
+    doom_loop_threshold: int = 3
+    post_turn_summary_enabled: bool = True
     custom_block_terms: List[str] = field(default_factory=list)
     custom_warn_terms: List[str] = field(default_factory=list)
     allowlist_terms: List[str] = field(default_factory=list)
@@ -137,22 +176,69 @@ class FilterConfig:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return cls()
+        if not isinstance(raw, dict):
+            return cls()
         defaults = asdict(cls())
         merged = {k: raw.get(k, v) for k, v in defaults.items()}
         if merged["mode"] not in ("standard", "strict", "audit"):
             merged["mode"] = "standard"
+        if merged["cold_cache_autonomous_policy"] not in ("warn_only", "bypass"):
+            merged["cold_cache_autonomous_policy"] = "warn_only"
         for k in ("custom_block_terms", "custom_warn_terms", "allowlist_terms"):
             val = merged.get(k)
             merged[k] = [str(x).strip() for x in val if str(x).strip()] if isinstance(val, list) else []
-        for k in ("auto_strict_anthropic", "block_secrets", "block_aup_hard", "warn_sensitive_context", "warn_prompt_injection"):
+        for k in (
+            "master_enabled",
+            "auto_strict_anthropic",
+            "block_secrets",
+            "block_aup_hard",
+            "warn_sensitive_context",
+            "warn_prompt_injection",
+            "bloat_shield_enabled",
+            "bloat_cmd_shield_enabled",
+            "cmd_diet_enabled",
+            "dup_read_guard_enabled",
+            "task_spend_cap_enabled",
+            "session_skeleton_enabled",
+            "stop_verify_gate_enabled",
+            "stop_verify_strict_continue",
+            "cold_cache_guard_enabled",
+            "pre_swarm_hygiene_enabled",
+            "doom_loop_enabled",
+            "post_turn_summary_enabled",
+        ):
             merged[k] = bool(merged.get(k, defaults[k]))
+        merged["bloat_read_max_lines"] = max(50, min(_safe_int(merged.get("bloat_read_max_lines"), 450), 4000))
+        merged["bloat_file_kb_threshold"] = max(16, min(_safe_int(merged.get("bloat_file_kb_threshold"), 80), 2048))
+        merged["bloat_cmd_max_lines"] = max(40, min(_safe_int(merged.get("bloat_cmd_max_lines"), 160), 1000))
+        merged["cmd_diet_max_lines"] = max(30, min(_safe_int(merged.get("cmd_diet_max_lines"), 120), 500))
+        merged["dup_read_window_s"] = max(60, min(_safe_int(merged.get("dup_read_window_s"), 600), 7200))
+        merged["task_max_tool_calls"] = max(5, min(_safe_int(merged.get("task_max_tool_calls"), 25), 200))
+        merged["task_max_fresh_tokens"] = max(20000, min(_safe_int(merged.get("task_max_fresh_tokens"), 180000), 2_000_000))
+        merged["cold_cache_min_tokens"] = max(20000, min(_safe_int(merged.get("cold_cache_min_tokens"), 80000), 1_000_000))
+        merged["pre_swarm_hygiene_tokens"] = max(20000, min(_safe_int(merged.get("pre_swarm_hygiene_tokens"), 60000), 1_000_000))
+        merged["doom_loop_threshold"] = max(2, min(_safe_int(merged.get("doom_loop_threshold"), 3), 10))
         return cls(**merged)
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.015 * (attempt + 1))
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
 
 def mask_secrets(text: str) -> Tuple[str, int]:
@@ -174,7 +260,7 @@ class PreflightFilter:
         config_path: Optional[Path] = None,
         log_path: Optional[Path] = None,
     ) -> None:
-        env_dir = os.environ.get("HUD_FILTER_DIR")
+        env_dir = os.environ.get("HUD_FILTER_DIR") or os.environ.get("KV_CACHE_HUD_DATA_DIR") or os.environ.get("PLUGIN_DATA")
         root = Path(env_dir) if env_dir else project_root_dir()
         self.config_path = config_path or (root / "filter_rules.json")
         self.log_path = log_path or (root / "filter_events.jsonl")
@@ -188,15 +274,47 @@ class PreflightFilter:
         cfg = self.config
         if "mode" in updates and updates["mode"] in ("standard", "strict", "audit"):
             cfg.mode = str(updates["mode"])
+        if "cold_cache_autonomous_policy" in updates and updates["cold_cache_autonomous_policy"] in ("warn_only", "bypass"):
+            cfg.cold_cache_autonomous_policy = str(updates["cold_cache_autonomous_policy"])
         for key in (
+            "master_enabled",
             "auto_strict_anthropic",
             "block_secrets",
             "block_aup_hard",
             "warn_sensitive_context",
             "warn_prompt_injection",
+            "bloat_shield_enabled",
+            "bloat_cmd_shield_enabled",
+            "cmd_diet_enabled",
+            "dup_read_guard_enabled",
+            "task_spend_cap_enabled",
+            "session_skeleton_enabled",
+            "stop_verify_gate_enabled",
+            "stop_verify_strict_continue",
+            "cold_cache_guard_enabled",
+            "pre_swarm_hygiene_enabled",
+            "doom_loop_enabled",
+            "post_turn_summary_enabled",
         ):
             if key in updates:
                 setattr(cfg, key, bool(updates[key]))
+        int_bounds = (
+            ("bloat_read_max_lines", 50, 4000),
+            ("bloat_file_kb_threshold", 16, 2048),
+            ("bloat_cmd_max_lines", 40, 1000),
+            ("cmd_diet_max_lines", 30, 500),
+            ("dup_read_window_s", 60, 7200),
+            ("task_max_tool_calls", 5, 200),
+            ("task_max_fresh_tokens", 20000, 2_000_000),
+            ("cold_cache_min_tokens", 20000, 1_000_000),
+            ("pre_swarm_hygiene_tokens", 20000, 1_000_000),
+            ("doom_loop_threshold", 2, 10),
+        )
+        for key, lo, hi in int_bounds:
+            if key in updates:
+                cur_val = getattr(cfg, key)
+                parsed = _safe_int(updates[key], cur_val)
+                setattr(cfg, key, max(lo, min(parsed, hi)))
         for key in ("custom_block_terms", "custom_warn_terms", "allowlist_terms"):
             if key in updates:
                 raw_val = updates[key]
@@ -390,6 +508,154 @@ class PreflightFilter:
         elif findings:
             decision = "WARN"
         return {"decision": decision, "findings": findings}
+
+    def evaluate_bloat_shield(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        cwd: str = "",
+        data_dir: Optional[Path] = None,
+        conv_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Guards against single-step context bloat via PreToolUse argument overwrite."""
+        if not self.config.bloat_shield_enabled or not isinstance(args, dict):
+            return None
+        low_tool = (tool_name or "").lower()
+        if low_tool in ("read_file", "view_file"):
+            has_range = (
+                args.get("StartLine") is not None
+                or args.get("EndLine") is not None
+                or args.get("start_line") is not None
+                or args.get("end_line") is not None
+            )
+            if has_range:
+                return None
+            raw_path = str(args.get("Path") or args.get("AbsolutePath") or args.get("file_path") or "").strip()
+            if not raw_path:
+                return None
+            target = Path(raw_path)
+            if not target.is_absolute() and cwd:
+                target = Path(cwd) / target
+            if not target.is_file():
+                return None
+            if target.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".mp4", ".mp3", ".wav", ".ico"):
+                return None
+            try:
+                size_bytes = target.stat().st_size
+            except OSError:
+                return None
+            threshold_bytes = self.config.bloat_file_kb_threshold * 1024
+            if size_bytes >= threshold_bytes:
+                max_lines = self.config.bloat_read_max_lines
+                size_kb = round(size_bytes / 1024.0, 1)
+                est_toks = size_bytes // 4
+                self._append_event(
+                    {
+                        "ts": time.time(),
+                        "source": "bloat_shield",
+                        "model_name": "",
+                        "decision": "WARN",
+                        "rule_ids": ["BLOAT_READ_CAP"],
+                        "labels": [f"Giới hạn đọc {target.name} ({size_kb} KB ~{est_toks:,} tok) -> dòng 1..{max_lines}"],
+                        "snippet": str(target)[:120],
+                    }
+                )
+                return {
+                    "rule_id": "BLOAT_READ_CAP",
+                    "file": str(target),
+                    "size_kb": size_kb,
+                    "est_tokens": est_toks,
+                    "overwrite": {"StartLine": 1, "EndLine": max_lines},
+                    "reason": (
+                        f"[KenShield Defender Bloat Shield] Tệp {target.name} nặng {size_kb} KB (~{est_toks:,} tok). "
+                        f"Đã giới hạn đọc dòng 1–{max_lines} để chống phình ngữ cảnh."
+                    ),
+                }
+        elif low_tool == "run_command" and (self.config.bloat_cmd_shield_enabled or self.config.cmd_diet_enabled):
+            return self._evaluate_command_bloat_shield(args, cwd=cwd, data_dir=data_dir, conv_id=conv_id)
+        return None
+
+    def _evaluate_command_bloat_shield(
+        self,
+        args: Dict[str, Any],
+        cwd: str = "",
+        data_dir: Optional[Path] = None,
+        conv_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        cmd_key = "CommandLine" if "CommandLine" in args else ("command" if "command" in args else "")
+        if not cmd_key:
+            return None
+        cmd = str(args.get(cmd_key) or "").strip()
+        if not cmd:
+            return None
+        if any(tok in cmd for tok in ("|", ">", ";", "&&", "||", "\n")):
+            return None
+        low = cmd.lower()
+        max_lines = self.config.bloat_cmd_max_lines
+        pipe_cap = f"Select-Object -First {max_lines}" if os.name == "nt" else f"head -n {max_lines}"
+
+        rewritten = ""
+        label = ""
+        rule_id = "BLOAT_CMD_CAP"
+        if self.config.bloat_cmd_shield_enabled and re.match(r"^git\s+log\b", low):
+            if not re.search(r"(?:\s-n\s*\d+|\s-\d+|\s--max-count\b)", low):
+                rewritten = f"{cmd} -n 30 --oneline"
+                label = "Giới hạn git log -> -n 30 --oneline"
+        elif self.config.bloat_cmd_shield_enabled and re.match(r"^git\s+diff\b", low):
+            if not re.search(r"(?:--stat|--shortstat|--name-only|--name-status|--numstat)", low):
+                rewritten = f"{cmd} | {pipe_cap}"
+                label = f"Giới hạn git diff -> {max_lines} dòng đầu"
+        elif self.config.bloat_cmd_shield_enabled and re.match(r"^(?:get-childitem|gci|ls|dir)\b", low) and ("-recurse" in low or " /s" in low):
+            if "-exclude" not in low and "-depth" not in low:
+                rewritten = f"{cmd} | {pipe_cap}"
+                label = f"Giới hạn quét đệ quy -> {max_lines} dòng đầu"
+        elif self.config.bloat_cmd_shield_enabled and re.match(r"^(?:get-content|gc|cat|type)\s+", cmd, re.IGNORECASE):
+            m_cat = re.match(r"^(?:get-content|gc|cat|type)\s+[\"']?([^\"'\s]+)[\"']?$", cmd, re.IGNORECASE)
+            if m_cat:
+                target = Path(m_cat.group(1))
+                if not target.is_absolute() and cwd:
+                    target = Path(cwd) / target
+                if target.is_file():
+                    try:
+                        size_bytes = target.stat().st_size
+                    except OSError:
+                        size_bytes = 0
+                    if size_bytes >= self.config.bloat_file_kb_threshold * 1024:
+                        rewritten = f"{cmd} | {pipe_cap}"
+                        label = f"Giới hạn đọc log {target.name} ({round(size_bytes / 1024.0, 1)} KB) -> {max_lines} dòng"
+        elif self.config.cmd_diet_enabled and is_noisy_command(cmd):
+            py_exe = resolve_console_python()
+            rewritten = build_wrapped_command(
+                cmd,
+                py_exe=py_exe,
+                max_lines=self.config.cmd_diet_max_lines,
+                data_dir=data_dir or self.config_path.parent,
+                conv_id=conv_id,
+            )
+            rule_id = "CMD_OUTPUT_DIET"
+            label = f"Nén output lệnh ồn qua KenShield Output Diet (tối đa {self.config.cmd_diet_max_lines} dòng)"
+
+        if not rewritten:
+            return None
+        self._append_event(
+            {
+                "ts": time.time(),
+                "source": "cmd_diet" if rule_id == "CMD_OUTPUT_DIET" else "bloat_shield",
+                "model_name": "",
+                "decision": "WARN",
+                "rule_ids": [rule_id],
+                "labels": [label],
+                "snippet": cmd[:120],
+            }
+        )
+        return {
+            "rule_id": rule_id,
+            "file": cmd[:80],
+            "size_kb": 0.0,
+            "est_tokens": 0,
+            "overwrite": {cmd_key: rewritten},
+            "reason": f"[KenShield Defender] {label}.",
+        }
 
     def _append_event(self, event: Dict[str, Any]) -> None:
         try:

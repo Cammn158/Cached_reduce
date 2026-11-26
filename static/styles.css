@@ -1,16 +1,16 @@
 :root {
-  --bg: #0d1117;
-  --surface: #131922;
-  --surface-alt: #18202b;
-  --border: #263140;
-  --border-strong: #39485d;
-  --text: #e6edf3;
-  --muted: #8b98a9;
-  --green: #22c55e;
-  --red: #ef4444;
-  --yellow: #eab308;
+  --bg: var(--color-background-primary, #0d1117);
+  --surface: var(--color-background-secondary, #131922);
+  --surface-alt: var(--color-background-tertiary, #18202b);
+  --border: var(--color-border-primary, #263140);
+  --border-strong: var(--color-border-secondary, #39485d);
+  --text: var(--color-text-primary, #e6edf3);
+  --muted: var(--color-text-secondary, #8b98a9);
+  --green: var(--color-text-success, #22c55e);
+  --red: var(--color-text-danger, #ef4444);
+  --yellow: var(--color-text-warning, #eab308);
   --orange: #f97316;
-  --cyan: #38bdf8;
+  --cyan: var(--color-text-info, #38bdf8);
   --blue: #3b82f6;
   --purple: #a78bfa;
 }
@@ -21,7 +21,7 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-sans, "Segoe UI", system-ui, -apple-system, sans-serif);
   font-size: 13px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
@@ -955,3 +955,123 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
 .text-yellow { color: var(--yellow); }
 .text-cyan { color: var(--cyan); }
 .text-muted { color: var(--muted); }
+
+.file-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--cyan);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+}
+.file-link:hover {
+  text-decoration-style: solid;
+}
+
+.mcp-toast {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 99;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-size: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.shields-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.shield-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.shield-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-alt);
+}
+.shield-pill .shield-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+.shield-pill.shield-on {
+  border-color: rgba(34, 197, 94, 0.35);
+}
+.shield-pill.shield-on .shield-dot {
+  background: var(--green);
+}
+.shield-pill.shield-off {
+  opacity: 0.7;
+}
+.shield-pill.shield-info {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+.shield-pill.shield-info .shield-dot {
+  background: var(--cyan);
+}
+.shield-pill strong {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--cyan);
+}
+
+.role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1.5;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+.role-swarm {
+  color: var(--purple);
+  background: rgba(167, 139, 250, 0.14);
+  border: 1px solid rgba(167, 139, 250, 0.45);
+}
+.role-worker {
+  color: var(--cyan);
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+}
+
+/* Compact Side Pane (aux_pane) responsive layout */
+@media (max-width: 720px) {
+  .hud-shell { padding: 8px 10px 20px; }
+  .shields-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-grid { grid-template-columns: 1fr !important; }
+  .work-progress-grid { grid-template-columns: 1fr !important; }
+  .filter-terms-grid { grid-template-columns: 1fr !important; }
+  .live-strip { flex-direction: column; align-items: flex-start; gap: 6px; }
+  .live-strip-right { width: 100%; justify-content: space-between; flex-wrap: wrap; }
+  .control-bar { flex-direction: column; align-items: stretch; }
+  .tab-nav { overflow-x: auto; flex-wrap: nowrap; }
+  .tab-btn { white-space: nowrap; }
+}

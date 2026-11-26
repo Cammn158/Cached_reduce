@@ -77,12 +77,41 @@ function fmtAction(act) {
   return act.target ? `${act.verb}: ${act.target}` : act.verb;
 }
 
+const getMcpBridge = () => (typeof window !== "undefined" ? window.__MCP_HUD_BRIDGE__ || null : null);
+
+function showToast(msg, durationMs = 2600) {
+  let node = el("mcpToastBox");
+  if (!node) {
+    node = document.createElement("div");
+    node.id = "mcpToastBox";
+    node.className = "mcp-toast hidden";
+    document.body.appendChild(node);
+  }
+  node.textContent = msg;
+  node.classList.remove("hidden");
+  clearTimeout(node._timer);
+  node._timer = setTimeout(() => node.classList.add("hidden"), durationMs);
+}
+
 async function postJson(url, body = {}) {
+  const bridge = getMcpBridge();
+  if (bridge) {
+    return bridge.postApi(url, body);
+  }
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  return res.json();
+}
+
+async function getJson(url) {
+  const bridge = getMcpBridge();
+  if (bridge) {
+    return bridge.getApi(url);
+  }
+  const res = await fetch(url);
   return res.json();
 }
 
@@ -196,6 +225,18 @@ function renderParallelDock(state) {
         ? fmtAction(lastAct)
         : s.last_user_prompt || s.first_user_prompt || "Chưa có thao tác gần đây";
       const subBadge = s.subagent_count > 0 ? ` · +${s.subagent_count} tác tử` : "";
+      const isSwarmCoord = Boolean(s.is_swarm_coordinator);
+      const isWorker = Boolean(s.is_worker);
+      const roleBadgeHtml = isSwarmCoord
+        ? `<span class="role-badge role-swarm" title="Swarm Coordinator (${Number(s.active_children_count || 0)}/${Number(s.total_children_count || 0)} worker hoạt động)">SWARM${Number(s.total_children_count || 0) > 0 ? ` ${Number(s.active_children_count || 0)}/${Number(s.total_children_count || 0)}` : ""}</span>`
+        : isWorker
+        ? `<span class="role-badge role-worker" title="Swarm Worker (depth ${Number(s.nesting_depth || 1)})">WORKER</span>`
+        : "";
+      const hasChildren = Number(s.total_children_count || s.subagent_count || 0) > 0;
+      const freshLabel = isSwarmCoord && hasChildren ? "Swarm Fresh" : "Fresh";
+      const freshVal = isSwarmCoord && hasChildren
+        ? (s.swarm_total_fresh ?? s.rollup_fresh_input ?? s.total_fresh_input)
+        : (s.rollup_fresh_input ?? s.total_fresh_input);
       const cardCls = `dock-card${isSelected ? " selected" : ""}${isUrgent ? " urgent" : ""}`;
       const showHandoff = ttl <= 90 && (s.current_context || 0) >= 20000;
 
@@ -205,6 +246,7 @@ function renderParallelDock(state) {
             <div class="dock-title-wrap">
               <span class="dock-dot ${dotCls}"></span>
               <span class="dock-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
+              ${roleBadgeHtml}
             </div>
             <span class="dock-ttl ${ttlCls}">${escapeHtml(ttlLabel)}</span>
           </div>
@@ -214,7 +256,7 @@ function renderParallelDock(state) {
           </div>
           <div class="dock-work" title="${escapeHtml(workLine)}">${escapeHtml(workLine)}</div>
           <div class="dock-foot">
-            <span class="text-muted">Fresh <strong class="text-red">${fmtTok(s.rollup_fresh_input ?? s.total_fresh_input)}</strong> · Cache <strong class="text-green">${fmtTok(s.rollup_cache_read ?? s.total_cache_read)}</strong></span>
+            <span class="text-muted">${freshLabel} <strong class="text-red">${fmtTok(freshVal)}</strong> · Cache <strong class="text-green">${fmtTok(s.rollup_cache_read ?? s.total_cache_read)}</strong></span>
             ${showHandoff ? `<button class="btn-link text-yellow" data-dock-handoff="${escapeHtml(s.session_id)}" type="button">Handoff</button>` : ""}
           </div>
         </div>
@@ -265,6 +307,13 @@ function renderWorkProgress(state) {
 
   const actions = (sess.recent_actions || []).slice(-4).reverse();
   const files = (sess.recent_files || []).slice(-4).reverse();
+  const canOpenFile = Boolean(getMcpBridge());
+  const renderFileEntry = (pathStr, label) => {
+    if (canOpenFile && pathStr) {
+      return `<button class="file-link" data-open-file="${escapeHtml(pathStr)}" title="Mở tệp trong Antigravity: ${escapeHtml(pathStr)}" type="button">${escapeHtml(label)}</button>`;
+    }
+    return `<span title="${escapeHtml(pathStr || label)}">${escapeHtml(label)}</span>`;
+  };
   body.innerHTML = `
     <div class="work-col">
       <div class="work-col-label">Mục tiêu &amp; Yêu cầu gần nhất</div>
@@ -273,16 +322,98 @@ function renderWorkProgress(state) {
     </div>
     <div class="work-col">
       <div class="work-col-label">Thao tác gần nhất</div>
-      ${actions.length ? `<ul class="work-list">${actions.map((a) => `<li>#${a.step_index} ${escapeHtml(fmtAction(a))}</li>`).join("")}</ul>` : `<div class="text-muted">Chưa có thao tác công cụ</div>`}
+      ${actions.length ? `<ul class="work-list">${actions.map((a) => `<li>#${a.step_index} ${a.file_path && canOpenFile ? `${escapeHtml(a.verb)}: ${renderFileEntry(a.file_path, a.target || a.file_path)}` : escapeHtml(fmtAction(a))}</li>`).join("")}</ul>` : `<div class="text-muted">Chưa có thao tác công cụ</div>`}
     </div>
     <div class="work-col">
       <div class="work-col-label">Tệp vừa chạm tới</div>
-      ${files.length ? `<ul class="work-list">${files.map((f) => `<li title="${escapeHtml(f)}">${escapeHtml(f.split(/[\\/]/).pop() || f)}</li>`).join("")}</ul>` : `<div class="text-muted">Chưa ghi nhận tệp</div>`}
+      ${files.length ? `<ul class="work-list">${files.map((f) => `<li>${renderFileEntry(f, f.split(/[\\/]/).pop() || f)}</li>`).join("")}</ul>` : `<div class="text-muted">Chưa ghi nhận tệp</div>`}
     </div>
   `;
 }
 
+function renderV2ShieldsStrip(state) {
+  const pre = state.preflight || {};
+  const cfg = pre.config || {};
+  const ana = state.analytics || {};
+  const hyg = state.context_hygiene || {};
+  const tax = (state.customizations || {}).shadow_tax || {};
+  const masterOn = Boolean(cfg.master_enabled ?? true);
+
+  const masterBtn = el("btnMasterShield");
+  if (masterBtn) {
+    masterBtn.textContent = masterOn ? "KenShield: BẬT" : "KenShield: TẮT";
+    masterBtn.className = masterOn ? "btn btn-primary" : "btn btn-danger-ghost";
+  }
+
+  const setPill = (id, valId, enabled, text) => {
+    const node = el(id);
+    const valNode = el(valId);
+    if (!node || !valNode) return;
+    const active = masterOn && Boolean(enabled);
+    node.classList.toggle("shield-on", active);
+    node.classList.toggle("shield-off", !active);
+    valNode.textContent = masterOn ? text : "TẠM TẮT";
+  };
+
+  const coldOn = Boolean(cfg.cold_cache_guard_enabled ?? true);
+  const coldCnt = Number(pre.cold_cache_blocks_count || 0);
+  const coldMin = Math.round(Number(cfg.cold_cache_min_tokens || 80000) / 1000);
+  setPill("pillColdCache", "pillColdCacheVal", coldOn, coldOn ? `>=${coldMin}k · cứu ${coldCnt}` : "TẮT");
+
+  const dietOn = Boolean(cfg.cmd_diet_enabled ?? true) || Boolean(cfg.bloat_shield_enabled ?? true);
+  const dietSaved = Number(pre.cmd_diet_saved_tokens || 0);
+  const bloatCnt = Number(pre.bloat_shield_count || 0);
+  setPill(
+    "pillBloatShield",
+    "pillBloatShieldVal",
+    dietOn,
+    dietOn ? (dietSaved > 0 ? `-${fmtTok(dietSaved)} · ${bloatCnt}` : `ON · chặn ${bloatCnt}`) : "TẮT"
+  );
+
+  const dupOn = Boolean(cfg.dup_read_guard_enabled ?? true);
+  const dupCnt = Number(pre.dup_read_blocks_count || 0);
+  setPill("pillDupRead", "pillDupReadVal", dupOn, dupOn ? `ON · chặn ${dupCnt}` : "TẮT");
+
+  const capOn = Boolean(cfg.task_spend_cap_enabled ?? true);
+  const capCnt = Number(pre.spend_cap_hits_count || 0);
+  setPill("pillSpendCap", "pillSpendCapVal", capOn, capOn ? `<= ${Number(cfg.task_max_tool_calls || 25)}t · ${capCnt}` : "TẮT");
+
+  const doomOn = Boolean(cfg.doom_loop_enabled ?? true);
+  const doomCnt = Number(pre.doom_loop_breaks_count || 0);
+  const doomTh = Number(cfg.doom_loop_threshold || 3);
+  setPill("pillDoomLoop", "pillDoomLoopVal", doomOn, doomOn ? `>=${doomTh} lỗi · phanh ${doomCnt}` : "TẮT");
+
+  const verOn = Boolean(cfg.stop_verify_gate_enabled ?? true);
+  const verStrict = Boolean(cfg.stop_verify_strict_continue);
+  setPill("pillVerifyGate", "pillVerifyGateVal", verOn, verOn ? (verStrict ? "STRICT" : "ON") : "TẮT");
+
+  if (el("pillHygieneVal")) {
+    const hScore = Number(hyg.score ?? 100);
+    const hGrade = String(hyg.grade || "CLEAN");
+    el("pillHygieneVal").textContent = `${hScore}/100 · ${hGrade}`;
+    const hNode = el("pillHygiene");
+    if (hNode) {
+      hNode.classList.toggle("shield-off", Boolean(hyg.rot_warning));
+      hNode.classList.toggle("shield-info", !hyg.rot_warning);
+    }
+  }
+
+  if (el("pillShadowTaxVal")) {
+    const totalTax = Number(tax.total_shadow_tax_tokens ?? (state.customizations || {}).total_fixed_overhead_tokens ?? 0);
+    el("pillShadowTaxVal").textContent = `~${fmtTok(totalTax)}/turn`;
+  }
+
+  const daily = ana.daily_burn || [];
+  const latestDay = daily[daily.length - 1];
+  if (el("pillBurnTodayVal")) {
+    el("pillBurnTodayVal").textContent = latestDay
+      ? `${fmtTok(latestDay.fresh_tokens)} (${latestDay.cache_pct}%)`
+      : `~${fmtTok(ana.median_warm_fresh_per_step || 0)}/bước`;
+  }
+}
+
 function renderOverview(state) {
+  renderV2ShieldsStrip(state);
   const sav = state.savings || {};
   el("savingsSincePill").textContent = sav.hud_started_ts ? `Mở lúc ${fmtClock(sav.hud_started_ts)}` : "--:--:--";
   el("runSavedBig").textContent = `+${fmtTok(sav.run_total_saved_tokens || 0)}`;
@@ -343,6 +474,7 @@ function renderOverview(state) {
     el("ttlUrgentLabel").textContent = `${scope.min_ttl_project_name} · ${scope.min_ttl_session_title}`;
     el("btnJumpUrgent").dataset.sid = scope.min_ttl_session_id;
     el("btnHandoffUrgent").dataset.sid = scope.min_ttl_session_id;
+    if (el("btnNewSessionUrgent")) el("btnNewSessionUrgent").dataset.sid = scope.min_ttl_session_id;
   } else {
     urgentRow.classList.add("hidden");
   }
@@ -391,7 +523,7 @@ function renderOverview(state) {
 
 async function loadMissReasons() {
   try {
-    const data = await fetch("/api/sessions").then((r) => r.json());
+    const data = await getJson("/api/sessions");
     const reasons = data.miss_reasons_summary || {};
     const entries = Object.entries(reasons);
     el("missReasonSummary").innerHTML = entries.length
@@ -504,17 +636,27 @@ function renderProjectsTab(state, force = false) {
               (t) => `<option value="${escapeHtml(t)}"${(s.tag || "") === t ? " selected" : ""}>${t || "--"}</option>`
             ).join("");
             const subNote = s.subagent_count > 0 ? ` · +${s.subagent_count} tác tử` : isSub ? ` · subagent (${s.agent_name || "con"})` : "";
+            const isSwarmCoord = Boolean(s.is_swarm_coordinator);
+            const isWorker = Boolean(s.is_worker || isSub);
+            const roleBadgeHtml = isSwarmCoord
+              ? `<span class="role-badge role-swarm">SWARM${Number(s.total_children_count || 0) > 0 ? ` ${Number(s.active_children_count || 0)}/${Number(s.total_children_count || 0)}` : ""}</span>`
+              : isWorker
+              ? `<span class="role-badge role-worker">WORKER</span>`
+              : "";
+            const swarmFreshHtml = isSwarmCoord && Number(s.total_children_count || s.subagent_count || 0) > 0
+              ? `<div class="meta-mono" title="Tổng Fresh Input của Coordinator + toàn bộ Worker">Swarm Fresh: ${fmtTok(s.swarm_total_fresh ?? s.rollup_fresh_input ?? s.total_fresh_input)}</div>`
+              : "";
             return `
               <tr class="${isSub ? "row-subagent" : ""}" data-sid="${escapeHtml(s.session_id)}">
                 <td><input type="checkbox" class="chk-del-row" data-sid="${escapeHtml(s.session_id)}" ${checked} ${disabled} /></td>
                 <td>
-                  <div><strong>${escapeHtml(s.title)}</strong></div>
+                  <div><strong>${escapeHtml(s.title)}</strong>${roleBadgeHtml}</div>
                   <div class="text-muted" style="font-size:11px">${escapeHtml(s.project_name)}${escapeHtml(subNote)}</div>
                 </td>
                 <td>${stateBadge}</td>
                 <td><select class="tag-select" data-tag-sid="${escapeHtml(s.session_id)}">${tagOpts}</select></td>
                 <td>${s.llm_steps}</td>
-                <td><span class="text-green">${fmtTok(s.total_cache_read)}</span> / <span class="text-red">${fmtTok(s.total_fresh_input)}</span></td>
+                <td><span class="text-green">${fmtTok(s.total_cache_read)}</span> / <span class="text-red">${fmtTok(s.total_fresh_input)}</span>${swarmFreshHtml}</td>
                 <td class="text-yellow">${s.cache_miss_count}</td>
                 <td class="text-muted">${fmtAge(s.file_mtime, state.server_ts)}</td>
                 <td>
@@ -535,12 +677,61 @@ function renderProjectsTab(state, force = false) {
   if (!el("handoffTextarea").value && sessions[0]) {
     loadHandoffPreview(sessions[0].session_id);
   }
+
+  renderAnalyticsPanels(state);
+}
+
+function renderAnalyticsPanels(state) {
+  const ana = state.analytics || {};
+  const daily = ana.daily_burn || [];
+  const topFiles = ana.top_files || [];
+  const topTools = ana.top_tools || [];
+  const medWarm = Number(ana.median_warm_fresh_per_step || 0);
+
+  if (el("burnRateMetaPill")) {
+    el("burnRateMetaPill").textContent = `Fresh ấm trung vị: ${fmtTok(medWarm)}/bước`;
+  }
+  const burnWrap = el("dailyBurnTableWrap");
+  if (burnWrap) {
+    burnWrap.innerHTML = daily.length
+      ? `<table><thead><tr><th>Ngày</th><th>Bước</th><th>Fresh Đốt</th><th>Cache %</th><th>Rớt / Bloat</th></tr></thead><tbody>${[...daily]
+          .reverse()
+          .map(
+            (d) =>
+              `<tr><td class="meta-mono">${escapeHtml(d.date)}</td><td>${d.steps}</td><td class="text-red">${fmtTok(d.fresh_tokens)}</td><td class="${d.cache_pct >= 75 ? "text-green" : "text-yellow"}">${d.cache_pct}%</td><td><span class="text-yellow">${d.miss_count}</span> / <span style="color:#f97316">${d.bloat_count}</span></td></tr>`
+          )
+          .join("")}</tbody></table>`
+      : `<div class="text-muted">Chưa có dữ liệu 7 ngày gần nhất.</div>`;
+  }
+
+  if (el("costAttrMetaPill")) {
+    el("costAttrMetaPill").textContent = `${topFiles.length} tệp · ${topTools.length} tool`;
+  }
+  const attrWrap = el("costAttrTableWrap");
+  if (attrWrap) {
+    const canOpenFile = Boolean(getMcpBridge());
+    const rows = [
+      ...topFiles.slice(0, 6).map((f) => {
+        const nameHtml = canOpenFile && f.file_path
+          ? `<button class="file-link" data-open-file="${escapeHtml(f.file_path)}" title="${escapeHtml(f.file_path)}" type="button">${escapeHtml(f.name)}</button>`
+          : `<span title="${escapeHtml(f.file_path || f.name)}">${escapeHtml(f.name)}</span>`;
+        return `<tr><td><span class="meta-mono">[File]</span> ${nameHtml}</td><td>${f.hits}</td><td class="text-red">${fmtTok(f.total_fresh)}</td><td style="color:#f97316">+${fmtTok(f.total_delta)}</td></tr>`;
+      }),
+      ...topTools.slice(0, 4).map(
+        (t) =>
+          `<tr><td><span class="meta-mono">[Tool]</span> <code>${escapeHtml(t.tool)}</code></td><td>${t.calls}</td><td class="text-red">${fmtTok(t.total_fresh)}</td><td style="color:#f97316">+${fmtTok(t.total_delta)}</td></tr>`
+      ),
+    ];
+    attrWrap.innerHTML = rows.length
+      ? `<table><thead><tr><th>Tệp / Công cụ</th><th>Lượt</th><th>Fresh ước tính</th><th>+Context</th></tr></thead><tbody>${rows.join("")}</tbody></table>`
+      : `<div class="text-muted">Chưa đủ dữ liệu quy đổi chi phí tệp/công cụ.</div>`;
+  }
 }
 
 async function loadHandoffPreview(sid) {
   if (!sid) return;
   try {
-    const h = await fetch(`/api/handoff?session_id=${encodeURIComponent(sid)}`).then((r) => r.json());
+    const h = await getJson(`/api/handoff?session_id=${encodeURIComponent(sid)}`);
     el("handoffTextarea").value = h.markdown || "";
     el("handoffTextarea").dataset.sid = sid;
   } catch (_) {}
@@ -733,12 +924,36 @@ function renderAll(state) {
 
 function hydrateFilterForm(cfg) {
   if (!cfg) return;
+  if (el("chkMasterShield")) el("chkMasterShield").checked = Boolean(cfg.master_enabled ?? true);
   el("selFilterMode").value = cfg.mode || "standard";
   el("chkAutoStrictAnthropic").checked = Boolean(cfg.auto_strict_anthropic);
   el("chkBlockSecrets").checked = Boolean(cfg.block_secrets);
   el("chkBlockAupHard").checked = Boolean(cfg.block_aup_hard);
   el("chkWarnSensitive").checked = Boolean(cfg.warn_sensitive_context);
   el("chkWarnInjection").checked = Boolean(cfg.warn_prompt_injection);
+  if (el("chkBloatShield")) el("chkBloatShield").checked = Boolean(cfg.bloat_shield_enabled ?? true);
+  if (el("inpBloatKb")) el("inpBloatKb").value = Number(cfg.bloat_file_kb_threshold || 80);
+  if (el("inpBloatMaxLines")) el("inpBloatMaxLines").value = Number(cfg.bloat_read_max_lines || 450);
+  if (el("chkBloatCmdShield")) el("chkBloatCmdShield").checked = Boolean(cfg.bloat_cmd_shield_enabled ?? true);
+  if (el("inpBloatCmdLines")) el("inpBloatCmdLines").value = Number(cfg.bloat_cmd_max_lines || 160);
+  if (el("chkCmdDiet")) el("chkCmdDiet").checked = Boolean(cfg.cmd_diet_enabled ?? true);
+  if (el("inpCmdDietLines")) el("inpCmdDietLines").value = Number(cfg.cmd_diet_max_lines || 120);
+  if (el("chkDupReadGuard")) el("chkDupReadGuard").checked = Boolean(cfg.dup_read_guard_enabled ?? true);
+  if (el("inpDupReadWindow")) el("inpDupReadWindow").value = Number(cfg.dup_read_window_s || 600);
+  if (el("chkTaskSpendCap")) el("chkTaskSpendCap").checked = Boolean(cfg.task_spend_cap_enabled ?? true);
+  if (el("inpTaskMaxTools")) el("inpTaskMaxTools").value = Number(cfg.task_max_tool_calls || 25);
+  if (el("inpTaskMaxFresh")) el("inpTaskMaxFresh").value = Number(cfg.task_max_fresh_tokens || 180000);
+  if (el("chkSessionSkeleton")) el("chkSessionSkeleton").checked = Boolean(cfg.session_skeleton_enabled ?? true);
+  if (el("chkStopVerifyGate")) el("chkStopVerifyGate").checked = Boolean(cfg.stop_verify_gate_enabled ?? true);
+  if (el("chkStopVerifyStrict")) el("chkStopVerifyStrict").checked = Boolean(cfg.stop_verify_strict_continue ?? false);
+  if (el("chkColdCacheGuard")) el("chkColdCacheGuard").checked = Boolean(cfg.cold_cache_guard_enabled ?? true);
+  if (el("inpColdCacheTokens")) el("inpColdCacheTokens").value = Number(cfg.cold_cache_min_tokens || 80000);
+  if (el("selColdCacheAutonomousPolicy")) el("selColdCacheAutonomousPolicy").value = cfg.cold_cache_autonomous_policy || "warn_only";
+  if (el("chkPreSwarmHygiene")) el("chkPreSwarmHygiene").checked = Boolean(cfg.pre_swarm_hygiene_enabled ?? true);
+  if (el("inpPreSwarmHygieneTokens")) el("inpPreSwarmHygieneTokens").value = Number(cfg.pre_swarm_hygiene_tokens || 60000);
+  if (el("chkDoomLoop")) el("chkDoomLoop").checked = Boolean(cfg.doom_loop_enabled ?? true);
+  if (el("inpDoomLoopThreshold")) el("inpDoomLoopThreshold").value = Number(cfg.doom_loop_threshold || 3);
+  if (el("chkPostTurnSummary")) el("chkPostTurnSummary").checked = Boolean(cfg.post_turn_summary_enabled ?? true);
   el("txtCustomBlock").value = (cfg.custom_block_terms || []).join("\n");
   el("txtCustomWarn").value = (cfg.custom_warn_terms || []).join("\n");
   el("txtCustomAllow").value = (cfg.allowlist_terms || []).join("\n");
@@ -761,35 +976,68 @@ function renderAgentTab(state, forceForm) {
     : `Cache đang ấm (${fmtTok(adv.current_context || 0)} · còn ${fmtMMSS(adv.ttl_remaining_s || 0)}) — giữ nốt pha`;
   el("tierCacheSafety").className = adv.cache_switch_safe ? "text-green" : "text-yellow";
 
-  const ovTok = Number(custom.total_fixed_overhead_tokens || 0);
-  el("customOverheadPill").textContent = `~${fmtTok(ovTok)} tok cố định`;
+  const shadowTax = custom.shadow_tax || {};
+  const ovTok = Number(shadowTax.total_shadow_tax_tokens ?? custom.total_fixed_overhead_tokens ?? 0);
+  el("customOverheadPill").textContent = `Shadow Tax ~${fmtTok(ovTok)} tok/turn`;
   el("customOverheadPill").className = `meta-mono${custom.overhead_warning ? " text-yellow" : ""}`;
   el("customWorkspaceLabel").textContent = custom.workspace_path || "Chưa xác định";
 
   const hk = custom.hud_hook || {};
-  el("customHookStatus").textContent = hk.installed
-    ? (hk.enabled ? "Đang BẬT (PreInvocation + PreToolUse)" : "Đã cài · Đang TẮT")
-    : "Chưa cài vào ~/.gemini/config/hooks.json";
-  el("customHookStatus").className = hk.installed && hk.enabled ? "text-green" : "text-yellow";
+  if (state.plugin_mode) {
+    const mOn = Boolean(cfg.master_enabled ?? true);
+    el("customHookStatus").textContent = mOn
+      ? "KenShield Defender ĐANG BẬT (SessionStart · PreInvocation · PreToolUse · PostToolUse · Stop)"
+      : "KenShield Defender ĐANG TẠM TẮT (bấm KenShield: TẮT ở thanh trên để bật lại)";
+    el("customHookStatus").className = mOn ? "text-green" : "text-yellow";
+  } else {
+    el("customHookStatus").textContent = hk.installed
+      ? (hk.enabled ? "Đang BẬT (PreInvocation + PreToolUse)" : "Đã cài · Đang TẮT")
+      : "Chưa cài vào ~/.gemini/config/hooks.json";
+    el("customHookStatus").className = hk.installed && hk.enabled ? "text-green" : "text-yellow";
+  }
   el("customStrategyStatus").textContent = `${custom.has_model_strategy_skill ? "Skill: Đã cài" : "Skill: Chưa có"} · ${custom.has_workspace_model_rule ? "Rule dự án: Đã có" : "Rule dự án: Chưa tạo"}`;
 
+  const canOpenFile = Boolean(getMcpBridge());
   const rules = custom.rules || [];
   const skills = custom.skills || [];
+  const mcpItems = shadowTax.mcp_breakdown || [];
   const rowsHtml = [
+    ...mcpItems.map(
+      (m) =>
+        `<div class="custom-item-row"><span><strong>[MCP/${escapeHtml(m.source || "measured")}]</strong> ${escapeHtml(m.server)}</span><span class="meta-mono">${m.tool_count || 0} tools · ~${m.est_tokens} tok</span></div>`
+    ),
     ...rules.map(
       (r) =>
-        `<div class="custom-item-row"><span><strong>[Rule/${escapeHtml(r.scope)}]</strong> ${escapeHtml(r.name)}</span><span class="meta-mono">${r.always_on ? "always_on" : escapeHtml(r.trigger)} · ~${r.est_tokens} tok</span></div>`
+        `<div class="custom-item-row"><span><strong>[Rule/${escapeHtml(r.scope)}]</strong> ${canOpenFile && r.path ? `<button class="file-link" data-open-file="${escapeHtml(r.path)}" type="button">${escapeHtml(r.name)}</button>` : escapeHtml(r.name)}</span><span class="meta-mono">${r.always_on ? "always_on" : escapeHtml(r.trigger)} · ~${r.est_tokens} tok</span></div>`
     ),
     ...skills.map(
       (s) =>
-        `<div class="custom-item-row"><span><strong>[Skill/${escapeHtml(s.scope)}]</strong> ${escapeHtml(s.name)}</span><span class="meta-mono">meta ~${s.meta_tokens} / full ~${s.full_tokens} tok</span></div>`
+        `<div class="custom-item-row"><span><strong>[Skill/${escapeHtml(s.scope)}]</strong> ${canOpenFile && s.path ? `<button class="file-link" data-open-file="${escapeHtml(s.path)}" type="button">${escapeHtml(s.name)}</button>` : escapeHtml(s.name)}</span><span class="meta-mono">meta ~${s.meta_tokens} / full ~${s.full_tokens} tok</span></div>`
     ),
   ];
   el("customItemsWrap").innerHTML = rowsHtml.length
     ? rowsHtml.join("")
-    : `<div class="text-muted">Chưa phát hiện Rule hoặc Skill tùy chỉnh.</div>`;
+    : `<div class="text-muted">Chưa phát hiện Rule, Skill hoặc MCP nào.</div>`;
 
-  el("filterModePill").textContent = String(cfg.mode || "standard").toUpperCase();
+  el("filterModePill").textContent = (cfg.master_enabled ?? true) ? String(cfg.mode || "standard").toUpperCase() : "PAUSED";
+  if (el("bloatShieldBadge")) {
+    el("bloatShieldBadge").textContent = `Chặn Bloat: ${Number(pre.bloat_shield_count || 0)}`;
+  }
+  if (el("coldCacheBadge")) {
+    el("coldCacheBadge").textContent = `Cứu Cây vàng: ${Number(pre.cold_cache_blocks_count || 0)}`;
+  }
+  if (el("doomLoopBadge")) {
+    el("doomLoopBadge").textContent = `Phanh vòng lặp: ${Number(pre.doom_loop_breaks_count || 0)}`;
+  }
+  if (el("dupReadBadge")) {
+    el("dupReadBadge").textContent = `Chặn đọc lặp: ${Number(pre.dup_read_blocks_count || 0)} (-${fmtTok(pre.dup_read_saved_tokens || 0)})`;
+  }
+  if (el("cmdDietBadge")) {
+    el("cmdDietBadge").textContent = `Output Diet: ${Number(pre.cmd_diet_count || 0)} (-${fmtTok(pre.cmd_diet_saved_tokens || 0)})`;
+  }
+  if (el("spendCapBadge")) {
+    el("spendCapBadge").textContent = `Spend Cap: ${Number(pre.spend_cap_hits_count || 0)}`;
+  }
   if (!filterFormHydrated || forceForm) {
     hydrateFilterForm(cfg);
     filterFormHydrated = true;
@@ -866,15 +1114,73 @@ async function copyHandoffForSession(sid, textOverride = "") {
   let md = textOverride;
   const targetSid = sid || el("sessionSelect").value || latestState?.active_session?.session_id || "";
   if (!md) {
-    const res = await fetch(`/api/handoff?session_id=${encodeURIComponent(targetSid)}&claim=1`).then((r) => r.json());
+    const res = await getJson(`/api/handoff?session_id=${encodeURIComponent(targetSid)}&claim=1`);
     md = res.markdown || "";
     el("handoffTextarea").value = md;
     if (res.session_id) el("handoffTextarea").dataset.sid = res.session_id;
   } else if (targetSid) {
-    fetch(`/api/handoff?session_id=${encodeURIComponent(targetSid)}&claim=1`).catch(() => {});
+    getJson(`/api/handoff?session_id=${encodeURIComponent(targetSid)}&claim=1`).catch(() => {});
   }
   if (navigator.clipboard && md) {
-    await navigator.clipboard.writeText(md);
+    try {
+      await navigator.clipboard.writeText(md);
+      showToast("Đã sao chép Smart Handoff vào Clipboard.");
+    } catch (_) {
+      showToast("Đã tạo Smart Handoff (xem ở tab Dự án).");
+    }
+  }
+  return md;
+}
+
+async function launchNewSessionHandoff(sid, textOverride = "") {
+  const bridge = getMcpBridge();
+  const targetSid = sid || el("sessionSelect").value || latestState?.active_session?.session_id || "";
+  let md = textOverride;
+  if (!md) {
+    const res = await getJson(`/api/handoff?session_id=${encodeURIComponent(targetSid)}&claim=1`);
+    md = res.markdown || "";
+    el("handoffTextarea").value = md;
+    if (res.session_id) el("handoffTextarea").dataset.sid = res.session_id;
+  } else if (targetSid) {
+    getJson(`/api/handoff?session_id=${encodeURIComponent(targetSid)}&claim=1`).catch(() => {});
+  }
+  if (!md) {
+    showToast("Chưa có dữ liệu phiên để tạo Handoff.");
+    return;
+  }
+  if (bridge && bridge.canSendMessage()) {
+    try {
+      const sent = await bridge.openNewSessionWithHandoff(md);
+      const newId = sent?.conversationId ? ` (${sent.conversationId.slice(0, 8)})` : "";
+      showToast(`Đã mở phiên mới với Smart Handoff${newId}!`);
+      return;
+    } catch (_) {}
+  }
+  await copyHandoffForSession(targetSid, md);
+}
+
+async function attachDiagnosticContext() {
+  const bridge = getMcpBridge();
+  if (!bridge || !bridge.canUpdateModelContext() || !latestState) return;
+  const sess = latestState.active_session || {};
+  const fsm = latestState.fsm || {};
+  const adv = latestState.tier_advisor || {};
+  const bloats = (latestState.steps || []).filter((s) => s.is_bloat).slice(-3);
+  const bloatNote = bloats.length
+    ? `Bloat steps: ${bloats.map((b) => `#${b.step_index} (+${fmtTok(b.delta_context)} via ${(b.tool_calls || []).join(",")})`).join("; ")}`
+    : "No recent bloat steps";
+  const text = [
+    `[KV Cache HUD Telemetry]`,
+    `- Session: ${sess.title || sess.session_id || "active"} | Model: ${sess.current_model || "--"}`,
+    `- Context: ${fmtTok(sess.current_context || 0)} tok | Cache Hit: ${sess.cache_pct || 0}% | Fresh: ${fmtTok(sess.total_fresh_input || 0)} | Misses: ${sess.cache_miss_count || 0}`,
+    `- TTL Remaining: ${Math.round(fsm.ttl_remaining_s || 0)}s | ${bloatNote}`,
+    adv.headline ? `- Tier Advisor: ${adv.headline}` : "",
+  ].filter(Boolean).join("\n");
+  try {
+    await bridge.attachDiagnosticContext(text);
+    showToast("Đã đính kèm chẩn đoán Cache/Bloat vào lượt gửi kế tiếp!");
+  } catch (_) {
+    showToast("Không thể gắn ngữ cảnh trên bề mặt hiện tại.");
   }
 }
 
@@ -1164,14 +1470,88 @@ function bindEvents() {
     window.close();
   });
 
-  el("btnExportJson").addEventListener("click", () => {
+  el("btnExportJson").addEventListener("click", async () => {
     const sid = el("sessionSelect").value || "";
+    const bridge = getMcpBridge();
+    if (bridge) {
+      const res = await getJson(`/api/export_json?session_id=${encodeURIComponent(sid)}`);
+      if (!res?.ok || !res.json_text) {
+        showToast(res?.error || "Không có dữ liệu phiên để xuất.");
+        return;
+      }
+      const blob = new Blob([res.json_text], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename || "kv_cache_hud.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`Đã xuất ${res.filename}`);
+      return;
+    }
     window.open(`/api/export_json?session_id=${encodeURIComponent(sid)}`, "_blank");
   });
 
   el("btnCopyHandoff").addEventListener("click", () => copyHandoffForSession(""));
   el("btnCopyHandoffBox").addEventListener("click", () => {
     copyHandoffForSession(el("handoffTextarea").dataset.sid || "", el("handoffTextarea").value);
+  });
+  if (el("btnNewSessionHandoff")) {
+    el("btnNewSessionHandoff").addEventListener("click", () => launchNewSessionHandoff(""));
+  }
+  if (el("btnNewSessionUrgent")) {
+    el("btnNewSessionUrgent").addEventListener("click", (ev) => {
+      launchNewSessionHandoff(ev.currentTarget.dataset.sid || "");
+    });
+  }
+  if (el("btnLaunchHandoffBox")) {
+    el("btnLaunchHandoffBox").addEventListener("click", () => {
+      launchNewSessionHandoff(el("handoffTextarea").dataset.sid || "", el("handoffTextarea").value);
+    });
+  }
+  if (el("btnAttachDiag")) {
+    el("btnAttachDiag").addEventListener("click", () => attachDiagnosticContext());
+  }
+  const quickToggleShield = async (field, label) => {
+    const cfg = latestState?.preflight?.config || {};
+    const cur = Boolean(cfg[field] ?? true);
+    const next = !cur;
+    const payload = { [field]: next };
+    if (field === "cmd_diet_enabled") {
+      payload.bloat_shield_enabled = next;
+      payload.bloat_cmd_shield_enabled = next;
+    }
+    const res = await postJson("/api/filter_rules", payload);
+    if (res.ok && latestState?.preflight) {
+      latestState.preflight.config = res.config || { ...cfg, ...payload };
+      hydrateFilterForm(latestState.preflight.config);
+      renderV2ShieldsStrip(latestState);
+      if (el("tab-agent").classList.contains("active")) renderAgentTab(latestState, false);
+      showToast(`${label}: ${next ? "ĐÃ BẬT" : "ĐÃ TẮT"}`);
+    }
+  };
+  if (el("btnMasterShield")) el("btnMasterShield").addEventListener("click", () => quickToggleShield("master_enabled", "KenShield Defender"));
+  if (el("pillColdCache")) el("pillColdCache").addEventListener("click", () => quickToggleShield("cold_cache_guard_enabled", "Cold-Cache Guard"));
+  if (el("pillBloatShield")) el("pillBloatShield").addEventListener("click", () => quickToggleShield("cmd_diet_enabled", "Output Diet & Bloat Shield"));
+  if (el("pillDupRead")) el("pillDupRead").addEventListener("click", () => quickToggleShield("dup_read_guard_enabled", "Duplicate-Read Guard"));
+  if (el("pillSpendCap")) el("pillSpendCap").addEventListener("click", () => quickToggleShield("task_spend_cap_enabled", "Task Spend Cap"));
+  if (el("pillDoomLoop")) el("pillDoomLoop").addEventListener("click", () => quickToggleShield("doom_loop_enabled", "Doom-Loop Breaker"));
+  if (el("pillVerifyGate")) el("pillVerifyGate").addEventListener("click", () => quickToggleShield("stop_verify_gate_enabled", "Stop Verification Gate"));
+  if (el("pillHygiene")) el("pillHygiene").addEventListener("click", () => switchTab("agent"));
+  if (el("pillShadowTax")) el("pillShadowTax").addEventListener("click", () => switchTab("agent"));
+  if (el("pillBurnToday")) el("pillBurnToday").addEventListener("click", () => switchTab("projects"));
+
+  document.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-open-file]");
+    if (!btn) return;
+    const bridge = getMcpBridge();
+    if (!bridge) return;
+    const fpath = btn.getAttribute("data-open-file") || "";
+    if (!fpath) return;
+    const ok = await bridge.openWorkspaceFile(fpath);
+    if (!ok) {
+      showToast("Không mở được tệp trên bề mặt này (chỉ hỗ trợ trong Side Pane).");
+    }
   });
 
   el("btnResetSavings").addEventListener("click", () => {
@@ -1202,7 +1582,7 @@ function bindEvents() {
   el("btnKaEnable").addEventListener("click", async () => showKaResult(await postJson("/api/keepalive/enable")));
   el("btnKaRestore").addEventListener("click", async () => showKaResult(await postJson("/api/keepalive/restore")));
   el("btnKaRefresh").addEventListener("click", async () => {
-    const res = await fetch("/api/network_status").then((r) => r.json());
+    const res = await getJson("/api/network_status");
     if (latestState && res.keepalive) {
       latestState.network.keepalive = res.keepalive;
       renderNetworkTab(latestState);
@@ -1255,7 +1635,7 @@ function bindEvents() {
     }
   });
   el("btnRescanCustom").addEventListener("click", async () => {
-    const res = await fetch("/api/customizations").then((r) => r.json());
+    const res = await getJson("/api/customizations");
     if (latestState && res.customizations) {
       latestState.customizations = res.customizations;
       renderAgentTab(latestState, false);
@@ -1265,18 +1645,47 @@ function bindEvents() {
 
   el("btnSaveFilterRules").addEventListener("click", async () => {
     const res = await postJson("/api/filter_rules", {
+      master_enabled: el("chkMasterShield") ? el("chkMasterShield").checked : true,
       mode: el("selFilterMode").value,
       auto_strict_anthropic: el("chkAutoStrictAnthropic").checked,
       block_secrets: el("chkBlockSecrets").checked,
       block_aup_hard: el("chkBlockAupHard").checked,
       warn_sensitive_context: el("chkWarnSensitive").checked,
       warn_prompt_injection: el("chkWarnInjection").checked,
+      bloat_shield_enabled: el("chkBloatShield") ? el("chkBloatShield").checked : true,
+      bloat_file_kb_threshold: el("inpBloatKb") ? Number(el("inpBloatKb").value || 80) : 80,
+      bloat_read_max_lines: el("inpBloatMaxLines") ? Number(el("inpBloatMaxLines").value || 450) : 450,
+      bloat_cmd_shield_enabled: el("chkBloatCmdShield") ? el("chkBloatCmdShield").checked : true,
+      bloat_cmd_max_lines: el("inpBloatCmdLines") ? Number(el("inpBloatCmdLines").value || 160) : 160,
+      cmd_diet_enabled: el("chkCmdDiet") ? el("chkCmdDiet").checked : true,
+      cmd_diet_max_lines: el("inpCmdDietLines") ? Number(el("inpCmdDietLines").value || 120) : 120,
+      dup_read_guard_enabled: el("chkDupReadGuard") ? el("chkDupReadGuard").checked : true,
+      dup_read_window_s: el("inpDupReadWindow") ? Number(el("inpDupReadWindow").value || 600) : 600,
+      task_spend_cap_enabled: el("chkTaskSpendCap") ? el("chkTaskSpendCap").checked : true,
+      task_max_tool_calls: el("inpTaskMaxTools") ? Number(el("inpTaskMaxTools").value || 25) : 25,
+      task_max_fresh_tokens: el("inpTaskMaxFresh") ? Number(el("inpTaskMaxFresh").value || 180000) : 180000,
+      session_skeleton_enabled: el("chkSessionSkeleton") ? el("chkSessionSkeleton").checked : true,
+      stop_verify_gate_enabled: el("chkStopVerifyGate") ? el("chkStopVerifyGate").checked : true,
+      stop_verify_strict_continue: el("chkStopVerifyStrict") ? el("chkStopVerifyStrict").checked : false,
+      cold_cache_guard_enabled: el("chkColdCacheGuard") ? el("chkColdCacheGuard").checked : true,
+      cold_cache_min_tokens: el("inpColdCacheTokens") ? Number(el("inpColdCacheTokens").value || 80000) : 80000,
+      cold_cache_autonomous_policy: el("selColdCacheAutonomousPolicy") ? el("selColdCacheAutonomousPolicy").value : "warn_only",
+      pre_swarm_hygiene_enabled: el("chkPreSwarmHygiene") ? el("chkPreSwarmHygiene").checked : true,
+      pre_swarm_hygiene_tokens: el("inpPreSwarmHygieneTokens") ? Number(el("inpPreSwarmHygieneTokens").value || 60000) : 60000,
+      doom_loop_enabled: el("chkDoomLoop") ? el("chkDoomLoop").checked : true,
+      doom_loop_threshold: el("inpDoomLoopThreshold") ? Number(el("inpDoomLoopThreshold").value || 3) : 3,
+      post_turn_summary_enabled: el("chkPostTurnSummary") ? el("chkPostTurnSummary").checked : true,
       custom_block_terms: el("txtCustomBlock").value,
       custom_warn_terms: el("txtCustomWarn").value,
       allowlist_terms: el("txtCustomAllow").value,
     });
+    if (res.ok && latestState?.preflight && res.config) {
+      latestState.preflight.config = res.config;
+      renderV2ShieldsStrip(latestState);
+      renderAgentTab(latestState, false);
+    }
     const box = el("filterSaveFeedback");
-    box.textContent = res.ok ? "Đã lưu cấu hình bộ lọc tiền gửi." : "Lỗi lưu cấu hình.";
+    box.textContent = res.ok ? "Đã lưu cấu hình KenShield Defender." : "Lỗi lưu cấu hình.";
     box.classList.remove("hidden");
   });
 
@@ -1296,7 +1705,7 @@ function bindEvents() {
     const res = await postJson("/api/preflight_check", {
       text,
       model_name: modelName,
-      source: "web_sandbox",
+      source: getMcpBridge() ? "mcp_sandbox" : "web_sandbox",
       record_event: true,
     });
     el("sandboxLatencyPill").textContent = `${res.elapsed_ms ?? 0} ms`;
@@ -1332,17 +1741,199 @@ function bindEvents() {
   el("btnClearFilterLogs").addEventListener("click", async () => {
     await postJson("/api/filter_events/clear");
   });
+
+  const runCompilePrompt = async () => {
+    const draft = el("txtPromptDraft")?.value || "";
+    const activeSid = latestState?.active_session?.session_id || "";
+    const wsPath = latestState?.active_session?.workspace_path || latestState?.customizations?.workspace_path || "";
+    const res = await postJson("/api/compile_prompt", {
+      draft,
+      session_id: activeSid,
+      workspace_path: wsPath,
+      attach_git_status: el("chkCompileGit") ? el("chkCompileGit").checked : true,
+      attach_symbols: el("chkCompileSymbols") ? el("chkCompileSymbols").checked : true,
+      diet_mode: el("selDietMode") ? el("selDietMode").value : "diff_only",
+    });
+    const banner = el("promptCostBanner");
+    if (!res.ok) {
+      if (banner) {
+        banner.className = "feedback-box verdict-warn";
+        banner.textContent = res.error || "Không thể biên dịch prompt.";
+      }
+      return null;
+    }
+    if (el("txtCompiledPrompt")) el("txtCompiledPrompt").value = res.compiled_prompt || "";
+    if (el("compiledTokPill")) el("compiledTokPill").textContent = `~${fmtTok(res.est_prompt_tokens || 0)} tok`;
+    if (el("promptLabWsPill")) el("promptLabWsPill").textContent = wsPath ? wsPath.split(/[\\/]/).pop() : "Global";
+    if (banner) {
+      const isCold = Boolean(res.cold_cache_risk);
+      const isBlk = res.preflight_decision === "BLOCK";
+      banner.className = `feedback-box ${isBlk ? "verdict-block" : isCold ? "verdict-warn" : "verdict-pass"}`;
+      const warnParts = [];
+      if (isBlk) warnParts.push("🛑 DLP/Policy BLOCK");
+      if (res.redacted_count > 0) warnParts.push(`🔒 Đã che ${res.redacted_count} bí mật`);
+      if (isCold) {
+        warnParts.push(
+          `🧊 Phiên cũ hết TTL (${fmtTok(res.active_context_tokens)} tok): gửi phiên cũ tốn ~${fmtTok(res.predicted_fresh_same_session)} Fresh vs phiên mới ~${fmtTok(res.predicted_fresh_new_session)}`
+        );
+      } else {
+        warnParts.push(
+          `✅ Dự báo Fresh: ~${fmtTok(res.predicted_fresh_same_session)} tok · TTL ${fmtMMSS(res.ttl_remaining_s || 0)}`
+        );
+      }
+      if ((res.attached || []).length) warnParts.push(`Đính kèm: ${res.attached.join(", ")}`);
+      banner.textContent = warnParts.join(" · ");
+    }
+    return res;
+  };
+
+  if (el("btnCompilePrompt")) {
+    el("btnCompilePrompt").addEventListener("click", () => {
+      runCompilePrompt();
+    });
+  }
+  if (el("btnCopyCompiled")) {
+    el("btnCopyCompiled").addEventListener("click", async () => {
+      let text = el("txtCompiledPrompt")?.value?.trim() || "";
+      if (!text) {
+        const res = await runCompilePrompt();
+        text = res?.compiled_prompt || "";
+      }
+      if (text && navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+        showToast("Đã sao chép Prompt đã biên dịch.");
+      }
+    });
+  }
+  if (el("btnSendCompiledCurrent")) {
+    el("btnSendCompiledCurrent").addEventListener("click", async () => {
+      const bridge = getMcpBridge();
+      let text = el("txtCompiledPrompt")?.value?.trim() || "";
+      if (!text) {
+        const res = await runCompilePrompt();
+        text = res?.compiled_prompt || "";
+      }
+      if (!text) return;
+      if (bridge && bridge.canSendMessage()) {
+        await bridge.sendPromptToCurrentSession(text);
+        showToast("Đã gửi Prompt tối ưu vào phiên hiện tại.");
+      }
+    });
+  }
+  if (el("btnSendCompiledNew")) {
+    el("btnSendCompiledNew").addEventListener("click", async () => {
+      const bridge = getMcpBridge();
+      let text = el("txtCompiledPrompt")?.value?.trim() || "";
+      if (!text) {
+        const res = await runCompilePrompt();
+        text = res?.compiled_prompt || "";
+      }
+      if (!text) return;
+      if (bridge && bridge.canSendMessage()) {
+        const sent = await bridge.openNewSessionWithHandoff(text);
+        const newId = sent?.conversationId ? ` (${sent.conversationId.slice(0, 8)})` : "";
+        showToast(`Đã gửi Prompt tối ưu sang phiên mới${newId}!`);
+      }
+    });
+  }
 }
 
-bindEvents();
-fetch("/api/state")
-  .then((r) => r.json())
-  .then((data) => {
-    renderAll(data);
-    el("selGuardMode").value = data.settings?.guard_mode || "auto";
-    el("inpGuardTokens").value = data.settings?.auto_guard_tokens || 50000;
-    el("chkSound").checked = Boolean(data.settings?.sound_enabled);
-    el("chkToast").checked = Boolean(data.settings?.toast_enabled);
-  })
-  .catch(() => {});
-connectWs();
+function hydrateInitialGuardControls(data) {
+  if (!data?.settings) return;
+  el("selGuardMode").value = data.settings.guard_mode || "auto";
+  el("inpGuardTokens").value = data.settings.auto_guard_tokens || 50000;
+  el("chkSound").checked = Boolean(data.settings.sound_enabled);
+  el("chkToast").checked = Boolean(data.settings.toast_enabled);
+}
+
+function syncMcpUiCapabilities(bridge) {
+  el("btnShutdownHud").classList.add("hidden");
+  const canMsg = bridge.canSendMessage();
+  const canCtx = bridge.canUpdateModelContext();
+  if (el("btnNewSessionHandoff")) el("btnNewSessionHandoff").classList.toggle("hidden", !canMsg);
+  if (el("btnNewSessionUrgent")) el("btnNewSessionUrgent").classList.toggle("hidden", !canMsg);
+  if (el("btnLaunchHandoffBox")) el("btnLaunchHandoffBox").classList.toggle("hidden", !canMsg);
+  if (el("btnSendCompiledCurrent")) el("btnSendCompiledCurrent").classList.toggle("hidden", !canMsg);
+  if (el("btnSendCompiledNew")) el("btnSendCompiledNew").classList.toggle("hidden", !canMsg);
+  if (el("btnAttachDiag")) el("btnAttachDiag").classList.toggle("hidden", !canCtx);
+  if (el("btnInstallHook")) el("btnInstallHook").classList.add("hidden");
+  if (el("btnDisableHook")) el("btnDisableHook").classList.add("hidden");
+  if (el("btnCopyHandoff")) {
+    el("btnCopyHandoff").textContent = canMsg ? "Copy Handoff v2" : "Handoff v2 (Git)";
+  }
+}
+
+function bootstrapHud() {
+  bindEvents();
+  const bridge = getMcpBridge();
+  if (bridge) {
+    let hydrated = false;
+    let pollInFlight = false;
+    let pollTimer = null;
+
+    const applyState = (data) => {
+      if (!data || !data.settings) return;
+      renderAll(data);
+      if (!hydrated) {
+        hydrated = true;
+        hydrateInitialGuardControls(data);
+        if (data.initial_tab) switchTab(data.initial_tab);
+      }
+      if (data.miss_reasons_summary && el("tab-projects").classList.contains("active")) {
+        const entries = Object.entries(data.miss_reasons_summary);
+        el("missReasonSummary").innerHTML = entries.length
+          ? entries.map(([k, v]) => `<span>${escapeHtml(MISS_LABELS[k] || k)}: <strong>${v}</strong></span>`).join(" · ")
+          : `<span>Chưa có lần rớt cache</span>`;
+      }
+      el("liveBadge").textContent = bridge.canSendMessage() ? "SIDE PANE" : "SIDEBAR";
+      el("liveBadge").className = "status-tag status-live";
+    };
+
+    const schedulePoll = () => {
+      if (hudStoppedByUser) return;
+      const running = latestState?.fsm?.phase && latestState.fsm.phase !== "IDLE_COOLING";
+      const delay = running ? 400 : 1000;
+      pollTimer = setTimeout(async () => {
+        if (pollInFlight) {
+          schedulePoll();
+          return;
+        }
+        pollInFlight = true;
+        try {
+          const includeMiss = el("tab-projects").classList.contains("active");
+          const data = await bridge.pollState(includeMiss);
+          if (data) applyState(data);
+        } catch (_) {
+          el("liveBadge").textContent = "ĐANG KẾT NỐI";
+          el("liveBadge").className = "status-tag status-offline";
+        } finally {
+          pollInFlight = false;
+          schedulePoll();
+        }
+      }, delay);
+    };
+
+    bridge.onStatePush((data) => applyState(data));
+    bridge.ready().then(() => {
+      syncMcpUiCapabilities(bridge);
+      bridge.pollState(true).then((data) => {
+        if (data) applyState(data);
+        schedulePoll();
+      }).catch(() => schedulePoll());
+    }).catch(() => {
+      el("liveBadge").textContent = "LỖI MCP";
+      el("liveBadge").className = "status-tag status-offline";
+    });
+    return;
+  }
+
+  getJson("/api/state")
+    .then((data) => {
+      renderAll(data);
+      hydrateInitialGuardControls(data);
+    })
+    .catch(() => {});
+  connectWs();
+}
+
+bootstrapHud();

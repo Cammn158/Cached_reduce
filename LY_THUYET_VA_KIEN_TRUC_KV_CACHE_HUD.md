@@ -262,3 +262,49 @@ Vì tiến trình Antigravity giữ kết nối ghi WAL trên `conversation_summ
 > 2. **Giảm số lần rớt `SOCKET_ENDPOINT_SWITCH`**: Sau khi bật `TCP Keep-Alive 15s`, các lỗi đứt kết nối/rớt cache ở bước suy luận lâu (`> 90s`) giảm rõ rệt.
 > 3. **Giảm `Fresh Input trung bình / bước`**: Tính bằng $\frac{\text{total\_fresh\_input}}{\text{llm\_steps}}$ trên các tác vụ có độ phức tạp tương đương. Duy trì tỷ lệ `Cache Read >= 85% - 92%` trên các phiên dài là dấu hiệu hệ thống đang vận hành gần ngưỡng tối ưu vật lý của Prefix Caching.
 > 4. **Độ trễ trung bình `HIT` vs `MISS`**: So sánh trực tiếp `HIT TB` và `MISS TB` trên thanh *Độ trễ phản hồi* để thấy rõ mỗi cú rớt Cache không chỉ tốn thêm Quota mà còn kéo dài thời gian Prefill.
+
+---
+
+## 9. Kiến Trúc Phòng Vệ Chủ Động v3.0 — KenShield Defender & Swarm Shield
+
+Từ phiên bản v3.0, hệ thống chuyển từ quan sát thụ động sang **phòng vệ vòng kín tại điểm chạm công cụ và phiên làm việc**, vận hành song song qua cả Web HUD (`server.py`) lẫn Antigravity Plugin (`mcp_server.py` + `hook_gate.py`).
+
+### 9.1. Giao tiếp Không Cổng (`Zero-Port File IPC`) & MCP App Side Pane
+
+```mermaid
+flowchart TD
+    IDE["Antigravity IDE (Chat & Tool Lifecycle)"]
+    HOOK["hook_gate.py (6 Hook Events)"]
+    IPC["hook_ipc.py (Sharded per-conv JSON + hud_snapshot.json)"]
+    MCP["mcp_server.py (stdio MCP + 4 Tools)"]
+    UI["ui_mcp/dist/app.html (Single-file esbuild Side Pane)"]
+
+    IDE -- "Pre/Post Events" --> HOOK
+    HOOK <-- "Atomic Read/Write" --> IPC
+    IDE <-- "JSON-RPC stdio" --> MCP
+    IPC --> MCP
+    MCP --> UI
+```
+
+- **Zero-Port File IPC ([hook_ipc.py](kv_cache_hud/hook_ipc.py)):** Mọi trạng thái theo từng `conversationId` (bộ đếm đọc lặp, turn budget, circuit breaker Cold-Cache, trạng thái swarm topology) được lưu phân mảnh theo từng shard JSON với cơ chế ghi nguyên tử (`_write_json_atomic`), tránh tranh chấp ghi khi nhiều tiến trình chạy song song và không phụ thuộc vào cổng HTTP `3380`.
+- **MCP App Side Pane ([mcp_server.py](kv_cache_hud/mcp_server.py) & [entry.js](ui_mcp/entry.js)):** Giao diện 6 Tab được `esbuild` ([build.mjs](ui_mcp/build.mjs)) đóng gói thành một tệp HTML duy nhất (`ui_mcp/dist/app.html`) nhúng inline CSS, JS và logo để render trực tiếp trong Antigravity Side Pane/Sidebar, ánh xạ các route `/api/*` sang `hud_poll_state`, `hud_control`, `hud_handoff` và `hud_preflight`.
+
+### 9.2. Chuỗi Phòng Vệ Đa Tầng (`Defense-in-Depth Pipeline`)
+
+> [!abstract]+ 6 Lớp Khiên Kiểm Soát Token Trong Chu Trình Agent
+> - **`SessionStart` — Static Repo Skeleton (`ast_reader.py`):** Tiêm bản đồ cấu trúc mã nguồn tĩnh một lần đầu phiên (bỏ qua `.git`, `node_modules`, `__pycache__`, `dist`, `build`) để giảm số bước dò tìm thư mục thừa.
+> - **`PreInvocation` — Cold-Cache, DLP & Pre-Swarm (`preflight_filter.py`, `hook_gate.py`):** Quét và che bí mật/injection; chặn tin nhắn ngắn gửi vào phiên nặng (`>= 80k` tok) khi `TTL == 00:00` (mỗi prompt chặn tối đa 1 lần, vượt qua bằng `!go`); nhắc Handoff trước khi kích hoạt `/swarm` trên phiên nặng.
+> - **`PreToolUse` — Diet & Intercept (`cmd_filter.py`, `ast_reader.py`, `hook_gate.py`):**
+>   - `Bloat Shield` & `Duplicate-Read Guard`: Giới hạn kích thước/dòng đọc file lớn (khuyến nghị `code_outline`/`read_symbol`) và chặn đọc lại cùng tệp chưa đổi trong cửa sổ thời gian (tự xóa dấu khi có `edit_file`/`write_file`).
+>   - `Output Diet` (`cmd_filter.py`): Bọc lệnh ồn (`pytest`, `npm`, `cargo`, `pio`, ...) để lọc ANSI/thanh tiến trình, nén dòng lặp và giữ nguyên đoạn lỗi + mã thoát.
+>   - `Task Spend Cap` & `Doom-Loop Breaker`: Phanh khi một lượt vượt ngưỡng tool call / Fresh token (tự động miễn trừ cho `/goal`) hoặc lặp lỗi liên tiếp.
+> - **`PostToolUse` & `PostInvocation`:** Cập nhật read-cache, ghi nhận token tiết kiệm vào `analytics.py` và chèn tóm tắt 0-token khi có sự kiện rớt cache/bloat.
+> - **`Stop` — Verification Gate:** Nhắc kiểm chứng test/build tối thiểu sau khi sửa mã nguồn (tùy chọn `strict` ép chạy tiếp tối đa 1 lần nếu chưa có bằng chứng kiểm thử) và đặt lại ngân sách lượt.
+
+### 9.3. Kiến Trúc `Swarm Shield` Cho Phiên Đa Tác Tử (`/swarm`, Subagents)
+
+Để tránh lỗi cắt ngang phiên tự trị hoặc ngắt nhầm khi TPU đang suy luận sâu ở chế độ đa tác tử, hệ thống áp dụng 4 nguyên tắc bảo vệ đồng thời:
+1. **Nhận diện Topology Coordinator / Worker:** Theo dõi cấu trúc cha–con từ log và sự kiện swarm để phân biệt phiên điều phối (`coordinator`) với các `worker` chạy song song.
+2. **Miễn trừ suy luận dài giữa lượt (`Mid-Turn Long Thinking`):** Chỉ áp dụng phanh ở lượt người dùng mới (`_is_fresh_user_turn`), tuyệt đối không cắt ngang giữa chừng khi TPU đang stream hoặc chờ kết quả subagent.
+3. **Cô lập shard đồng thời:** Tách trạng thái theo `conversationId` và ghi nguyên tử giúp nhiều worker (đã kiểm thử tới 8 worker chạy đồng thời) cập nhật độc lập mà không mất dữ liệu (`zero lost updates`).
+4. **Hạ nhiễu cảnh báo trong `QuotaGuardian`:** Tự động kìm cảnh báo TTL gây nhiễu đối với tiến trình TPU worker thuộc swarm đang hoạt động (`active_swarm`) và tự khôi phục theo dõi ngay khi phiên chuyển sang trạng thái nghỉ (`idle`).
