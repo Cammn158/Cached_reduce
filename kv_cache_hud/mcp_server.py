@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .ast_reader import code_outline, read_symbol
+from .code_graph import query_graph_impact, render_graph_map
 from .config import project_root_dir
 from .customization_scanner import (
     install_or_toggle_hud_hooks,
@@ -177,6 +178,38 @@ class KvCacheMcpAppServer:
                 },
             },
             {
+                "name": "graph_map",
+                "title": "Code Graph Map (0-LLM)",
+                "description": (
+                    "Return a compact local AST architecture map (module clusters + top god nodes) "
+                    "using cached 0-LLM indexing."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace_path": {"type": "string", "description": "Optional workspace path (defaults to active)."},
+                        "max_nodes": {"type": "integer", "description": "Max god nodes to return (default 10)."},
+                    },
+                },
+            },
+            {
+                "name": "graph_impact",
+                "title": "Code Graph Impact (0-LLM)",
+                "description": (
+                    "Trace callers, dependent modules (blast radius), dependencies, and related tests "
+                    "for a file or symbol without grepping the whole repo."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["target"],
+                    "properties": {
+                        "target": {"type": "string", "description": "File path, filename, or symbol/Class.method name."},
+                        "workspace_path": {"type": "string", "description": "Optional workspace path (defaults to active)."},
+                        "max_hops": {"type": "integer", "description": "Max dependency hops (1-3, default 2)."},
+                    },
+                },
+            },
+            {
                 "name": "hud_poll_state",
                 "title": "Poll HUD State",
                 "description": "Fetch live HUD telemetry snapshot for the MCP App UI.",
@@ -282,6 +315,10 @@ class KvCacheMcpAppServer:
             return self._handle_code_outline(args)
         if name == "read_symbol":
             return self._handle_read_symbol(args)
+        if name == "graph_map":
+            return self._handle_graph_map(args)
+        if name == "graph_impact":
+            return self._handle_graph_impact(args)
         if name == "hud_poll_state":
             return self._handle_poll_state(args)
         if name == "hud_control":
@@ -341,12 +378,19 @@ class KvCacheMcpAppServer:
         ctx = int(summary_row.get("current_context", 0))
         ttl = float(summary_row.get("ttl_remaining_s", 0.0))
         cache_pct = float(summary_row.get("cache_pct", 0.0))
-        miss_count = int(summary_row.get("miss_count", 0))
+        miss_count = int(summary_row.get("cache_miss_count", ledger.cache_miss_count))
         bloat_steps = sum(1 for st in ledger.steps if st.is_bloat)
+        guard_min_tokens = max(
+            10_000,
+            min(
+                int(self.engine.settings.auto_guard_tokens or 50_000),
+                int(self.engine.preflight.config.cold_cache_min_tokens or 80_000),
+            ),
+        )
 
-        if ttl <= 0.0 and ctx >= 50_000:
+        if ttl <= 0.0 and ctx >= guard_min_tokens:
             action = "HANDOFF_NOW"
-        elif 0.0 < ttl <= 60.0 and ctx >= 50_000:
+        elif 0.0 < ttl <= 60.0 and ctx >= guard_min_tokens:
             action = "KEEP_WARM_SOON"
         elif bloat_steps >= 2:
             action = "WATCH_BLOAT"
@@ -360,7 +404,7 @@ class KvCacheMcpAppServer:
             "ok": True,
             "session_id": ledger.session_id,
             "title": summary_row.get("title") or ledger.title or ledger.session_id[:12],
-            "model": summary_row.get("last_model") or ledger.last_model,
+            "model": summary_row.get("current_model") or ledger.current_model,
             "context_tokens": ctx,
             "cache_pct": cache_pct,
             "total_fresh_input": ledger.total_fresh_input,
@@ -385,9 +429,9 @@ class KvCacheMcpAppServer:
             "shadow_tax_tokens": int(shadow_tax.get("total_shadow_tax_tokens", 0)),
             "median_warm_fresh_per_step": int((state.get("analytics") or {}).get("median_warm_fresh_per_step", 0)),
         }
-        if bool(args.get("include_handoff_hint", False)) and (action == "HANDOFF_NOW" or ctx >= 80_000):
+        if bool(args.get("include_handoff_hint", False)) and (action == "HANDOFF_NOW" or ctx >= self.engine.preflight.config.cold_cache_min_tokens):
             alias = self.engine.settings.session_aliases.get(ledger.session_id, "")
-            data["handoff_markdown"] = build_handoff_prompt(ledger, alias=alias)
+            data["handoff_markdown"] = build_handoff_prompt(ledger, alias=alias, hygiene=hygiene)
 
         text = (
             f"[{data['title']}] model={data['model']} | ctx={ctx:,} tok | cache={cache_pct}% | "
@@ -426,6 +470,40 @@ class KvCacheMcpAppServer:
             return self._tool_result(str(res.get("error") or "Read symbol failed"), res, is_error=True)
         return self._tool_result(str(res["text"]), {k: v for k, v in res.items() if k != "text"})
 
+    def _resolve_graph_workspace(self, args: Dict[str, Any]) -> Optional[Path]:
+        raw_ws = str(args.get("workspace_path") or "").strip()
+        if raw_ws:
+            p = Path(raw_ws)
+            return p if p.is_dir() else None
+        return self.engine._resolve_active_workspace_path(self.engine._active_ledger())
+
+    def _handle_graph_map(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ws = self._resolve_graph_workspace(args)
+        if ws is None:
+            return self._tool_result("Workspace path not found.", {"ok": False, "error": "Workspace not found"}, is_error=True)
+        max_nodes = max(3, min(int(args.get("max_nodes") or 10), 25))
+        res = render_graph_map(ws, data_dir=self.engine.data_dir, max_nodes=max_nodes)
+        if not res.get("ok"):
+            return self._tool_result(str(res.get("error") or "Graph map failed"), res, is_error=True)
+        return self._tool_result(str(res["text"]), {k: v for k, v in res.items() if k != "text"})
+
+    def _handle_graph_impact(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        target = str(args.get("target") or "").strip()
+        if not target:
+            return self._tool_result("Missing required argument: target", {"ok": False, "error": "Missing target"}, is_error=True)
+        ws = self._resolve_graph_workspace(args)
+        if ws is None:
+            p = Path(target)
+            if p.is_absolute() and p.parent.is_dir():
+                ws = p.parent
+            else:
+                return self._tool_result("Workspace path not found.", {"ok": False, "error": "Workspace not found"}, is_error=True)
+        max_hops = max(1, min(int(args.get("max_hops") or 2), 3))
+        res = query_graph_impact(ws, target=target, data_dir=self.engine.data_dir, max_hops=max_hops)
+        if not res.get("ok"):
+            return self._tool_result(str(res.get("error") or "Graph impact failed"), res, is_error=True)
+        return self._tool_result(str(res["text"]), {k: v for k, v in res.items() if k != "text"})
+
     def _handle_poll_state(self, args: Dict[str, Any]) -> Dict[str, Any]:
         state = self._ensure_state()
         compact = _compact_state_for_mcp(state)
@@ -439,7 +517,8 @@ class KvCacheMcpAppServer:
         ledger = self.engine.transcript.sessions.get(sid) if sid else self.engine._active_ledger()
         alias = self.engine.settings.session_aliases.get(ledger.session_id, "") if ledger else ""
         state = self._ensure_state()
-        hyg = state.get("context_hygiene") if (ledger and state.get("active_session", {}).get("session_id") == ledger.session_id) else None
+        active_sess = state.get("active_session") or {}
+        hyg = state.get("context_hygiene") if (ledger and active_sess.get("session_id") == ledger.session_id) else None
         md = build_handoff_prompt(ledger, alias=alias, hygiene=hyg)
         claimed = 0
         if claim and ledger is not None:
@@ -574,11 +653,13 @@ class KvCacheMcpAppServer:
             else:
                 raw_ids = data.get("session_ids") or []
                 target_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
-            res = self.engine.transcript.delete_sessions(target_ids, mode=mode)
-            if not res.get("ok"):
-                return self._tool_result("delete_blocked", res)
+            if mode == "purge_disk":
+                res = self.engine.transcript.purge_sessions_disk(target_ids)
+            else:
+                res = self.engine.transcript.hide_sessions(target_ids)
+            deleted_ids = list(res.get("deleted_ids") or [])
             self.engine.settings.hidden_session_ids = sorted(self.engine.transcript.hidden_sessions)
-            for sid in res.get("deleted_ids", []):
+            for sid in deleted_ids:
                 self.engine.fsm.states.pop(sid, None)
                 if self.engine.settings.pinned_session_id == sid:
                     self.engine.settings.pinned_session_id = ""
@@ -587,15 +668,33 @@ class KvCacheMcpAppServer:
                     self.engine.settings.session_aliases.pop(sid, None)
                     self.engine.settings.session_tags.pop(sid, None)
             self.engine.settings.save(self.engine.settings_path)
-            self.engine.tick_once(force_all=False)
-            return self._tool_result("deleted", res)
+            self.engine.tick_once(force_all=True)
+            out_res = {
+                "ok": True,
+                "mode": mode,
+                "deleted_ids": deleted_ids,
+                "skipped_running": list(res.get("skipped_running") or []),
+                "errors": list(res.get("errors") or []),
+                "hidden_count": len(self.engine.transcript.hidden_sessions),
+            }
+            return self._tool_result("deleted", out_res)
 
         if action == "restore_hidden_sessions":
-            restored = self.engine.transcript.restore_hidden_sessions()
-            self.engine.settings.hidden_session_ids = []
+            raw_ids = data.get("session_ids")
+            ids = [str(x).strip() for x in raw_ids if str(x).strip()] if isinstance(raw_ids, list) else None
+            restored_ids = self.engine.transcript.restore_hidden_sessions(ids)
+            self.engine.settings.hidden_session_ids = sorted(self.engine.transcript.hidden_sessions)
             self.engine.settings.save(self.engine.settings_path)
             self.engine.tick_once(force_all=True)
-            return self._tool_result("restored", {"ok": True, "restored_count": restored})
+            return self._tool_result(
+                "restored",
+                {
+                    "ok": True,
+                    "restored_ids": restored_ids,
+                    "restored_count": len(restored_ids),
+                    "hidden_count": len(self.engine.transcript.hidden_sessions),
+                },
+            )
 
         if action == "update_settings":
             if "sound_enabled" in data:
@@ -646,7 +745,7 @@ class KvCacheMcpAppServer:
                 enabled=bool(data.get("enabled", True)),
                 include_tool_guard=bool(data.get("include_tool_guard", True)),
                 remove=bool(data.get("remove", False)),
-                port=self.engine.bound_port,
+                port=0 if self.engine.plugin_mode else self.engine.bound_port,
             )
             custom = self.engine.refresh_customizations()
             self.engine.tick_once(force_all=False)
@@ -724,7 +823,7 @@ class KvCacheMcpAppServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "kv-cache-hud", "version": "1.0.0"},
+                    "serverInfo": {"name": "kv-cache-hud", "version": "3.1.0"},
                 }
             elif method == "ping":
                 result = {}
@@ -808,7 +907,7 @@ async def run_stdio_server(
                 continue
 
             if isinstance(msg, dict):
-                reply = server.handle_jsonrpc(msg)
+                reply = await asyncio.to_thread(server.handle_jsonrpc, msg)
                 if reply is not None:
                     out_buf.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
                     out_buf.flush()

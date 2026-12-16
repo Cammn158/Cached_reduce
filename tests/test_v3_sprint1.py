@@ -411,7 +411,7 @@ class TestKenShieldSprint1(unittest.TestCase):
             pjson = json.loads((out_dir / "plugin.json").read_text(encoding="utf-8"))
             self.assertEqual(pjson["name"], "kv-cache-hud")
             self.assertEqual(pjson["displayName"], "KenShield Defender")
-            self.assertEqual(pjson["version"], "3.0.0")
+            self.assertEqual(pjson["version"], "3.1.0")
             rules_path = out_dir / "rules" / "AGENTS.md"
             self.assertTrue(rules_path.is_file())
             self.assertLessEqual(len(rules_path.read_text(encoding="utf-8")) // 4, 220)

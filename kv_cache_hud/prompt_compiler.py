@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .code_graph import query_graph_impact
 from .handoff_builder import collect_touched_symbols, collect_workspace_git_snapshot
 from .preflight_filter import PreflightFilter
 from .transcript_watcher import SessionLedger
@@ -91,6 +92,16 @@ def compile_prompt(
             attached_meta.append(f"symbols({len(sym_entries)} files)")
             for item in sym_entries:
                 context_lines.append(f"- `{item['file']}`: {', '.join(item['symbols'])}")
+        if eff_ws and Path(eff_ws).is_dir():
+            impact = query_graph_impact(Path(eff_ws), candidate_files[0], max_hops=2, max_items=6)
+            if impact.get("ok"):
+                deps = [d["file"] for d in (impact.get("dependents") or [])[:4]]
+                tests = list(impact.get("related_tests") or [])[:4]
+                if deps:
+                    context_lines.append(f"- Impact callers: {', '.join(f'`{d}`' for d in deps)}")
+                    attached_meta.append(f"graph({len(deps)})")
+                if tests:
+                    context_lines.append(f"- Related tests: {', '.join(f'`{t}`' for t in tests)}")
 
     if context_lines:
         sections.append("## Ngữ cảnh Đích\n" + "\n".join(context_lines))

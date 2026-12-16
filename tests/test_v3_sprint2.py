@@ -95,7 +95,10 @@ class TestKenShieldSprint2(unittest.TestCase):
                 for t in tools_resp["result"]["tools"]
                 if (t.get("_meta") or {}).get("ui", {}).get("visibility") != ["app"]
             ]
-            self.assertEqual(set(visible_to_model), {"open_hud", "get_cache_health", "code_outline", "read_symbol"})
+            self.assertEqual(
+                set(visible_to_model),
+                {"open_hud", "get_cache_health", "code_outline", "read_symbol", "graph_map", "graph_impact"},
+            )
 
             ol = srv.handle_jsonrpc(
                 {

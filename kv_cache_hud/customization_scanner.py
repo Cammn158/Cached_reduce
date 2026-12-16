@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -358,6 +359,12 @@ def scan_customizations(
     }
 
 
+_TOOL_HOOK_MATCHER = (
+    "read_file|view_file|run_command|edit_file|write_file|write_to_file|"
+    "replace_file_content|multi_replace_file_content|call_mcp_tool|search_web"
+)
+
+
 def _build_hook_command(event: str, port: int = 3380) -> str:
     py_exe = resolve_console_python()
     proj = str(project_root_dir())
@@ -417,8 +424,32 @@ def install_or_toggle_hud_hooks(
     if remove:
         existing.pop(HUD_HOOK_KEY, None)
     else:
+        if hooks_path is None and enabled:
+            plugin_hooks = default_gemini_config_dir() / "plugins" / "kv-cache-hud" / "hooks.json"
+            if plugin_hooks.is_file():
+                # Avoid double-firing hooks when the Antigravity plugin already ships hooks.json.
+                existing.pop(HUD_HOOK_KEY, None)
+                return {
+                    "ok": True,
+                    "message": (
+                        "Plugin KenShield Defender đã quản lý sẵn 6 Lifecycle Hooks tại "
+                        f"{plugin_hooks}. Không cần ghi đúp vào hooks.json toàn cục."
+                    ),
+                    "hooks_path": str(plugin_hooks),
+                    "installed": True,
+                    "enabled": True,
+                    "tool_guard": True,
+                    "managed_by_plugin": True,
+                }
         entry: Dict[str, Any] = {
             "enabled": bool(enabled),
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": _build_hook_command("SessionStart", port=port),
+                    "timeout": 5,
+                }
+            ],
             "PreInvocation": [
                 {
                     "type": "command",
@@ -426,11 +457,25 @@ def install_or_toggle_hud_hooks(
                     "timeout": 5,
                 }
             ],
+            "PostInvocation": [
+                {
+                    "type": "command",
+                    "command": _build_hook_command("PostInvocation", port=port),
+                    "timeout": 5,
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": _build_hook_command("Stop", port=port),
+                    "timeout": 5,
+                }
+            ],
         }
         if include_tool_guard:
             entry["PreToolUse"] = [
                 {
-                    "matcher": "run_command|read_file|view_file",
+                    "matcher": _TOOL_HOOK_MATCHER,
                     "hooks": [
                         {
                             "type": "command",
@@ -440,13 +485,32 @@ def install_or_toggle_hud_hooks(
                     ],
                 }
             ]
+            entry["PostToolUse"] = [
+                {
+                    "matcher": _TOOL_HOOK_MATCHER,
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": _build_hook_command("PostToolUse", port=port),
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ]
         existing[HUD_HOOK_KEY] = entry
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".tmp")
-        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(target)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
     except OSError as exc:
         return {"ok": False, "error": f"Không thể ghi hooks.json: {exc}", "hooks_path": str(target)}
 

@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
 import sys
 import time
-import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
-from .ast_reader import build_repo_skeleton
 from .config import DEFAULT_PORT
 from .hook_ipc import (
     append_hook_event,
@@ -30,7 +29,9 @@ from .hook_ipc import (
     read_hud_snapshot,
     record_code_edit,
     record_cold_cache_block,
+    record_dlp_block,
     record_doom_loop_outcome,
+    record_pending_read_cap,
     record_successful_read,
     record_terminal_hook_stop,
     record_verify_pass,
@@ -38,7 +39,9 @@ from .hook_ipc import (
     resolve_data_dir,
     resolve_read_target,
 )
-from .preflight_filter import PreflightFilter
+
+if TYPE_CHECKING:
+    from .preflight_filter import PreflightFilter
 
 _COLD_BYPASS_RE = re.compile(r"^\s*(?:!go\b|/compact\b|/handoff\b)", re.IGNORECASE)
 _GOAL_MODE_RE = re.compile(
@@ -60,15 +63,95 @@ _WRITE_TOOLS = {"edit_file", "write_file", "write_to_file", "replace_file_conten
 _TAIL_INITIAL_BYTES = 8192
 _TAIL_MEDIUM_BYTES = 65536
 _TAIL_MAX_BYTES = 262144
-_VERIFY_CMD_RE = re.compile(
-    r"(?:\b(?:pytest|unittest|vitest|jest|eslint|ruff|mypy|flake8|tsc|make|ninja)\b|"
-    r"\b(?:npm|pnpm|yarn)\s+(?:test|run\s+(?:test|build|lint|typecheck|check))\b|"
-    r"\bcargo\s+(?:test|build|check|clippy)\b|"
-    r"\b(?:pio|platformio)\s+(?:run|test|check)\b|"
-    r"\bidf\.py\s+build\b|\bgo\s+(?:test|build|vet)\b|\bcmake\s+--build\b|"
-    r"\bkv_cache_hud\.cmd_filter\b)",
+_VERIFY_SEG_RE = re.compile(
+    r"^\s*(?:&\s*)?(?:[\"']?[\w\\/:.-]*(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?[\"']?\s+-m\s+(?:pytest|unittest|mypy|ruff|flake8)\b|"
+    r"(?:pytest|vitest|jest|eslint|ruff|mypy|flake8|tsc|make|ninja)\b|"
+    r"(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:test|run\s+(?:test|build|lint|typecheck|check))\b|"
+    r"cargo\s+(?:test|build|check|clippy)\b|"
+    r"(?:pio|platformio)\s+(?:run|test|check)\b|"
+    r"idf\.py\s+build\b|go\s+(?:test|build|vet)\b|cmake\s+--build\b)",
     re.IGNORECASE,
 )
+_CMD_FILTER_B64_RE = re.compile(r"kv_cache_hud\.cmd_filter\b.*?--cmd-b64\s+([A-Za-z0-9+/=]+)", re.IGNORECASE)
+_NONZERO_EXIT_RE = re.compile(r"Command exited with code\s+(-?[1-9]\d*)", re.IGNORECASE)
+_FAILURE_OUTPUT_RE = re.compile(
+    r"(?:Traceback \(most recent call last\):|FAILED\s*\((?:failures|errors)=|\bERROR:\s+test_|"
+    r"Command failed|SyntaxError:|ImportError:|ModuleNotFoundError:|AssertionError:|"
+    r"npm ERR!|error\[E\d{4}\]:|error TS\d{4}:)",
+    re.IGNORECASE,
+)
+
+
+def _is_verify_command(cmd_txt: str) -> bool:
+    raw = (cmd_txt or "").strip()
+    if not raw:
+        return False
+    m_wrap = _CMD_FILTER_B64_RE.search(raw)
+    if m_wrap:
+        try:
+            raw = base64.b64decode(m_wrap.group(1).encode("ascii")).decode("utf-8", errors="replace")
+        except Exception:
+            return False
+    for segment in re.split(r"(?:;|&&|\|\||\r?\n)", raw):
+        if _VERIFY_SEG_RE.search(segment):
+            return True
+    return False
+
+
+def _extract_tool_failure(tool_name: str, payload: Dict[str, Any]) -> Tuple[bool, str]:
+    err_str = str(payload.get("error") or "").strip()
+    if err_str:
+        return True, err_str
+    if bool(payload.get("isError", False)):
+        return True, "Tool returned isError=true"
+
+    for key in ("exitCode", "exit_code", "returnCode", "return_code"):
+        val = payload.get(key)
+        if val is not None and not isinstance(val, bool):
+            code = _safe_int(val, 0)
+            if code != 0:
+                return True, f"Exit code {code}"
+
+    resp = payload.get("toolResponse")
+    if resp is None:
+        resp = payload.get("result")
+    if resp is None:
+        resp = payload.get("response")
+
+    text_chunks = []
+    if isinstance(resp, dict):
+        if bool(resp.get("isError", False)) or str(resp.get("status") or "").lower() in ("error", "failed"):
+            msg = str(resp.get("error") or resp.get("message") or "Tool failed").strip()
+            return True, msg[:160]
+        if str(resp.get("error") or "").strip():
+            return True, str(resp.get("error")).strip()[:160]
+        for key in ("exitCode", "exit_code", "returnCode", "return_code"):
+            val = resp.get(key)
+            if val is not None and not isinstance(val, bool):
+                code = _safe_int(val, 0)
+                if code != 0:
+                    return True, f"Exit code {code}"
+        for key in ("output", "stdout", "stderr", "text", "content"):
+            val = resp.get(key)
+            if isinstance(val, str) and val:
+                text_chunks.append(val)
+            elif isinstance(val, list):
+                for item in val[:4]:
+                    if isinstance(item, dict) and isinstance(item.get("text"), str):
+                        text_chunks.append(item["text"])
+    elif isinstance(resp, str) and resp:
+        text_chunks.append(resp)
+
+    if text_chunks and (tool_name or "").lower() == "run_command":
+        joined = "\n".join(text_chunks)[-4000:]
+        m_code = _NONZERO_EXIT_RE.search(joined)
+        if m_code:
+            return True, f"Command exited with code {m_code.group(1)}"
+        m_fail = _FAILURE_OUTPUT_RE.search(joined)
+        if m_fail:
+            return True, m_fail.group(0)[:120]
+
+    return False, ""
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -265,6 +348,8 @@ def _detect_execution_context(payload: Dict[str, Any], sinfo: Optional[Dict[str,
         or bool(snap_parent)
         or payload_depth > 0
         or bool(payload.get("parentConversationId"))
+        or bool(payload.get("isSubagent"))
+        or bool(str(payload.get("agentName") or "").strip())
     )
 
     is_active_swarm_coordinator = False
@@ -317,6 +402,8 @@ def _extract_workspace_path(payload: Dict[str, Any]) -> str:
 def _query_local_hud(endpoint: str, payload: Dict[str, Any], port: int = DEFAULT_PORT, timeout: float = 0.25) -> Optional[Dict[str, Any]]:
     if port <= 0:
         return None
+    import urllib.request
+
     url = f"http://127.0.0.1:{port}{endpoint}"
     req = urllib.request.Request(
         url,
@@ -348,7 +435,9 @@ def _format_findings_markdown(res: Dict[str, Any], blocked: bool) -> str:
     return "\n".join(lines)
 
 
-def _load_preflight(data_dir: Optional[Path] = None) -> PreflightFilter:
+def _load_preflight(data_dir: Optional[Path] = None) -> "PreflightFilter":
+    from .preflight_filter import PreflightFilter
+
     base = resolve_data_dir(data_dir)
     return PreflightFilter(
         config_path=base / "filter_rules.json",
@@ -647,6 +736,8 @@ def process_antigravity_pre_invocation(
 
     decision = str(res.get("decision") or "PASS")
     if decision == "BLOCK":
+        if conv_id:
+            record_dlp_block(resolved_dir, conv_id=conv_id)
         if not should_record_eval and res.get("findings"):
             snippet = str(res.get("masked_text") or prompt_text)[:120]
             pf._append_event(
@@ -825,7 +916,8 @@ def process_antigravity_pre_tool(
                 "decision": "force_ask",
                 "reason": (
                     f"[KenShield Defender Doom-Loop Breaker] `{tool_name}` đã lỗi liên tiếp {streak} lần trên cùng mục tiêu "
-                    f"({sig[:72]}). Xác nhận chạy tiếp hay dừng lại đổi chiến lược / tầng model?"
+                    f"({sig[:72]}). Dừng đoán mò — hãy dùng `systematic-debugging-lite` / `graph_impact` để truy gốc lỗi "
+                    "hoặc xác nhận đổi hướng?"
                 ),
             }
 
@@ -950,6 +1042,16 @@ def process_antigravity_pre_tool(
 
     bloat = pf.evaluate_bloat_shield(tool_name, args, cwd=cwd, data_dir=resolved_dir, conv_id=conv_id)
     if bloat is not None:
+        if conv_id and bloat.get("rule_id") == "BLOAT_READ_CAP":
+            ov = bloat.get("overwrite") if isinstance(bloat.get("overwrite"), dict) else {}
+            cap_end = _safe_int(ov.get("EndLine"), pf.config.bloat_read_max_lines)
+            record_pending_read_cap(
+                resolved_dir,
+                conv_id=conv_id,
+                target_path=Path(str(bloat.get("file") or "")),
+                max_end_line=cap_end,
+                tool_id=tool_id,
+            )
         append_hook_event(
             resolved_dir,
             {
@@ -977,52 +1079,56 @@ def process_antigravity_post_tool(
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool_id = str(tool_call.get("id") or "")
     tool_name = str(tool_call.get("name") or "")
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     conv_id = str(payload.get("conversationId") or "")
     cwd = str(payload.get("cwd") or "")
-    err_str = str(payload.get("error") or "").strip()
+    failed, err_str = _extract_tool_failure(tool_name, payload)
     step_idx = _safe_int(payload.get("stepIdx"), 0)
     if conv_id:
         resolved_dir = resolve_data_dir(data_dir)
-        sig = normalize_tool_signature(tool_name, args)
-        record_doom_loop_outcome(resolved_dir, conv_id=conv_id, signature=sig, failed=bool(err_str))
+        pf = _load_preflight(resolved_dir)
+        if pf.config.master_enabled:
+            sig = normalize_tool_signature(tool_name, args)
+            record_doom_loop_outcome(resolved_dir, conv_id=conv_id, signature=sig, failed=failed)
 
-        low_tool = tool_name.lower()
-        if low_tool in _READ_TOOLS and not err_str:
-            resolved_read = resolve_read_target(args, cwd=cwd)
-            if resolved_read is not None:
-                target_path, start_line, end_line = resolved_read
-                record_successful_read(
-                    resolved_dir,
-                    conv_id=conv_id,
-                    target_path=target_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    step_idx=step_idx,
-                )
-        elif low_tool in _WRITE_TOOLS:
-            for key in ("Path", "AbsolutePath", "TargetFile", "file_path"):
-                raw_p = str(args.get(key) or "").strip()
-                if raw_p:
-                    p = Path(raw_p)
-                    if not p.is_absolute() and cwd:
-                        p = Path(cwd) / p
-                    invalidate_cached_read(resolved_dir, conv_id=conv_id, target_path=p)
-                    if not err_str:
-                        record_code_edit(resolved_dir, conv_id=conv_id, target_path=p)
-                    break
-        elif low_tool == "run_command" and not err_str:
-            cmd_txt = str(args.get("CommandLine") or args.get("command") or "")
-            if cmd_txt and _VERIFY_CMD_RE.search(cmd_txt):
-                record_verify_pass(resolved_dir, conv_id=conv_id)
+            low_tool = tool_name.lower()
+            if low_tool in _READ_TOOLS and not failed:
+                resolved_read = resolve_read_target(args, cwd=cwd)
+                if resolved_read is not None:
+                    target_path, start_line, end_line = resolved_read
+                    record_successful_read(
+                        resolved_dir,
+                        conv_id=conv_id,
+                        target_path=target_path,
+                        start_line=start_line,
+                        end_line=end_line,
+                        step_idx=step_idx,
+                        tool_id=tool_id,
+                    )
+            elif low_tool in _WRITE_TOOLS:
+                for key in ("Path", "AbsolutePath", "TargetFile", "file_path"):
+                    raw_p = str(args.get(key) or "").strip()
+                    if raw_p:
+                        p = Path(raw_p)
+                        if not p.is_absolute() and cwd:
+                            p = Path(cwd) / p
+                        invalidate_cached_read(resolved_dir, conv_id=conv_id, target_path=p)
+                        if not failed:
+                            record_code_edit(resolved_dir, conv_id=conv_id, target_path=p)
+                        break
+            elif low_tool == "run_command" and not failed:
+                cmd_txt = str(args.get("CommandLine") or args.get("command") or "")
+                if cmd_txt and _is_verify_command(cmd_txt):
+                    record_verify_pass(resolved_dir, conv_id=conv_id)
 
         append_hook_event(
             resolved_dir,
             {
                 "kind": "tool_end",
                 "conversation_id": conv_id,
-                "tool_id": str(tool_call.get("id") or ""),
+                "tool_id": tool_id,
                 "tool_name": tool_name,
                 "step_idx": step_idx,
                 "error": err_str,
@@ -1112,6 +1218,18 @@ def process_antigravity_session_start(
     if _detect_execution_context(payload, topo_info)["is_worker"]:
         return {}
 
+    # Detect freshly spawned subagent transcripts before hud_snapshot refreshes.
+    raw_tp = str(payload.get("transcriptPath") or "").strip()
+    if raw_tp:
+        tp = Path(raw_tp)
+        if tp.is_file():
+            try:
+                head = tp.read_text(encoding="utf-8", errors="ignore")[:2048]
+                if '"parentConversationId"' in head or '"nestingDepth": 1' in head or '"nestingDepth":1' in head:
+                    return {}
+            except OSError:
+                pass
+
     ws_paths = payload.get("workspacePaths")
     raw_ws = ""
     if isinstance(ws_paths, list) and ws_paths:
@@ -1124,6 +1242,8 @@ def process_antigravity_session_start(
     ws_dir = Path(raw_ws)
     if not ws_dir.is_dir():
         return {}
+
+    from .ast_reader import build_repo_skeleton
 
     skel = build_repo_skeleton(ws_dir, max_depth=3, max_entries=70)
     if not skel.get("ok") or not skel.get("text"):
@@ -1147,8 +1267,8 @@ def process_antigravity_session_start(
                 "systemMessage": {
                     "systemMessage": (
                         f"{skel['text']}\n\n"
-                        "Use `code_outline` / `read_symbol` before reading large files in full."
-                    )
+                        "Use `code_outline` / `read_symbol` / `graph_impact` before reading large files."
+                    ),
                 }
             }
         ]

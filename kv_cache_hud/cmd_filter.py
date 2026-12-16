@@ -236,8 +236,9 @@ def build_wrapped_command(
     if conv_id:
         parts.extend(["--conv-id", conv_id])
     if os.name == "nt":
-        return f'$env:PYTHONPATH="{src_root}"; $env:PYTHONUTF8="1"; ' + " ".join(parts)
-    return f'PYTHONPATH="{src_root}" PYTHONUTF8=1 ' + " ".join(parts)
+        ps_pypath = f'if ($env:PYTHONPATH) {{ "{src_root};$env:PYTHONPATH" }} else {{ "{src_root}" }}'
+        return f'$env:PYTHONPATH = {ps_pypath}; $env:PYTHONUTF8="1"; ' + " ".join(parts)
+    return f'PYTHONPATH="{src_root}:${{PYTHONPATH:-}}" PYTHONUTF8=1 ' + " ".join(parts)
 
 
 def run_filtered_command(
@@ -247,15 +248,30 @@ def run_filtered_command(
     conv_id: str = "",
 ) -> int:
     resolved_dir = resolve_data_dir(data_dir)
-    proc = subprocess.run(
-        cmd,
-        shell=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    if os.name == "nt":
+        # Execute via Windows PowerShell so single-quoted args and PS syntax match Antigravity's shell.
+        ps_cmd = cmd.lstrip()
+        if ps_cmd.startswith('"'):
+            ps_cmd = "& " + ps_cmd
+        ps_script = f"{ps_cmd}; if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}"
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    else:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
     raw = proc.stdout or ""
     digest = hashlib.sha1(f"{time.time()}:{cmd}".encode("utf-8")).hexdigest()[:8]
     log_path = resolved_dir / "cmd_logs" / f"cmd_{int(time.time())}_{digest}.log"

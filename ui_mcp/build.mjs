@@ -8,34 +8,66 @@ const rootDir = path.resolve(__dirname, "..");
 const staticDir = path.join(rootDir, "static");
 const distDir = path.join(__dirname, "dist");
 fs.mkdirSync(distDir, { recursive: true });
+fs.mkdirSync(staticDir, { recursive: true });
 
-const built = await esbuild.build({
-  entryPoints: [path.join(__dirname, "entry.js")],
+const commonJsOpts = {
   bundle: true,
   minify: true,
   format: "esm",
   target: ["es2022"],
+  jsx: "automatic",
+  jsxImportSource: "preact",
+  loader: { ".js": "jsx", ".jsx": "jsx" },
+  write: false,
+};
+
+// 1. Minify CSS once via esbuild.
+const cssRes = await esbuild.build({
+  entryPoints: [path.join(__dirname, "src", "styles.css")],
+  bundle: true,
+  minify: true,
   write: false,
 });
+const minCss = cssRes.outputFiles[0].text;
 
-const bundledJs = built.outputFiles[0].text;
-const cssText = fs.readFileSync(path.join(staticDir, "styles.css"), "utf8");
-const logoBase64 = fs.readFileSync(path.join(staticDir, "hud_logo.png")).toString("base64");
-const logoDataUri = `data:image/png;base64,${logoBase64}`;
+// 2. Build single-file MCP App bundle (includes @modelcontextprotocol/ext-apps + Preact + Lucide + uPlot).
+const mcpJsRes = await esbuild.build({
+  ...commonJsOpts,
+  entryPoints: [path.join(__dirname, "entry.js")],
+});
+const safeMcpJs = mcpJsRes.outputFiles[0].text.replace(/<\/script>/gi, "<\\/script>");
 
-let html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
-html = html.replace(/<link rel="icon"[^>]*>\s*/g, "");
-html = html.replace(
-  /<link rel="stylesheet" href="\/static\/styles\.css"\s*\/?>/,
-  () => `<style>\n${cssText}\n</style>`,
-);
-html = html.replaceAll("/static/hud_logo.png", logoDataUri);
-html = html.replace(
-  /<script type="module" src="\/static\/app\.js"><\/script>/,
-  () => `<script type="module">\n${bundledJs}\n</script>`,
-);
+const mcpHtml =
+  `<!doctype html><html lang="vi"><head><meta charset="utf-8">` +
+  `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+  `<title>KenShield Defender</title><style>${minCss}</style></head>` +
+  `<body><div id="root"></div><script type="module">${safeMcpJs}</script></body></html>`;
 
-const outPath = path.join(distDir, "app.html");
-fs.writeFileSync(outPath, html, "utf8");
-const kb = (Buffer.byteLength(html, "utf8") / 1024).toFixed(1);
-console.log(`Built single-file MCP App HTML: ${outPath} (${kb} KB)`);
+const mcpOutPath = path.join(distDir, "app.html");
+fs.writeFileSync(mcpOutPath, mcpHtml, "utf8");
+
+// 3. Build shared Standalone Web HUD bundle (Preact + Lucide + uPlot without MCP ext-apps overhead).
+const webJsRes = await esbuild.build({
+  ...commonJsOpts,
+  entryPoints: [path.join(__dirname, "src", "web_entry.jsx")],
+});
+const webJs = webJsRes.outputFiles[0].text;
+
+fs.writeFileSync(path.join(staticDir, "styles.css"), minCss, "utf8");
+fs.writeFileSync(path.join(staticDir, "bundle.js"), webJs, "utf8");
+
+// Standalone index.html keeps hud_logo.png icon + btnShutdownHud anchor for backward E2E compatibility.
+const webHtml =
+  `<!doctype html><html lang="vi"><head><meta charset="utf-8">` +
+  `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+  `<title>KenShield Defender</title>` +
+  `<link rel="icon" type="image/png" href="/static/hud_logo.png">` +
+  `<link rel="stylesheet" href="/static/styles.css"></head>` +
+  `<body><div id="root" data-shutdown-anchor="btnShutdownHud"></div>` +
+  `<script type="module" src="/static/bundle.js"></script></body></html>\n`;
+
+fs.writeFileSync(path.join(staticDir, "index.html"), webHtml, "utf8");
+
+const mcpKb = (Buffer.byteLength(mcpHtml, "utf8") / 1024).toFixed(1);
+const webKb = (Buffer.byteLength(webJs, "utf8") / 1024).toFixed(1);
+console.log(`Built MCP App HTML: ${mcpOutPath} (${mcpKb} KB) | Web JS: ${webKb} KB`);

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 import webbrowser
 from collections import deque
@@ -95,9 +96,13 @@ class HudEngine:
     ) -> None:
         self.agy_dir = antigravity_dir or default_antigravity_dir()
         self.plugin_mode = plugin_mode
-        self.data_dir = resolve_data_dir(data_dir) if (data_dir is not None or plugin_mode) else (
-            settings_path.parent if settings_path is not None else project_root_dir()
-        )
+        if data_dir is not None or plugin_mode:
+            self.data_dir = resolve_data_dir(data_dir)
+        elif settings_path is not None:
+            self.data_dir = settings_path.parent
+        else:
+            self.data_dir = resolve_data_dir()
+        self._tick_lock = threading.RLock()
         self.settings_path = settings_path or (self.data_dir / "hud_settings.json")
         self.settings = HudSettings.load(self.settings_path)
 
@@ -504,6 +509,10 @@ class HudEngine:
         return picked
 
     def tick_once(self, force_all: bool = False) -> tuple[Dict[str, Any], bool]:
+        with self._tick_lock:
+            return self._tick_once_unlocked(force_all=force_all)
+
+    def _tick_once_unlocked(self, force_all: bool = False) -> tuple[Dict[str, Any], bool]:
         now = time.time()
         proc_info = self.proc_watcher.inspect_targets()
         net_snap = self.net_win.poll(now, proc_info)
@@ -768,10 +777,10 @@ class HudEngine:
 
     async def loop(self) -> None:
         self._running = True
-        self.tick_once(force_all=True)
+        await asyncio.to_thread(self.tick_once, True)
         while self._running:
             t0 = time.monotonic()
-            state, has_urgent = self.tick_once(force_all=False)
+            state, has_urgent = await asyncio.to_thread(self.tick_once, False)
             now = time.time()
             interval = 0.1 if has_urgent else 0.5
             if self.ws_clients and (now - self._last_broadcast) >= interval:
@@ -971,7 +980,10 @@ def build_app(
         claim = request.query.get("claim", "") == "1"
         ledger = engine.transcript.sessions.get(sid) if sid else engine._active_ledger()
         alias = engine.settings.session_aliases.get(ledger.session_id, "") if ledger else ""
-        md = build_handoff_prompt(ledger, alias=alias)
+        state = engine._latest_state or {}
+        active_sess = state.get("active_session") or {}
+        hyg = state.get("context_hygiene") if (ledger and active_sess.get("session_id") == ledger.session_id) else None
+        md = build_handoff_prompt(ledger, alias=alias, hygiene=hyg)
         claimed = 0
         if claim and ledger is not None:
             claimed = engine.savings.record_handoff_cutloss(

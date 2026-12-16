@@ -502,6 +502,26 @@ class PreflightFilter:
             cmd_res = self.evaluate(cmd, model_name=model_name, source="tool_hook", record_event=True)
             findings.extend(cmd_res["findings"])
 
+        if self.config.block_secrets:
+            for content_key in ("Content", "Replacement"):
+                content_val = args.get(content_key)
+                if isinstance(content_val, str) and content_val.strip():
+                    c_res = self.evaluate(content_val[:32_000], model_name=model_name, source="tool_write_dlp", record_event=False)
+                    secret_hits = [f for f in c_res["findings"] if f.get("category") == "SECRET_DLP"]
+                    if secret_hits:
+                        findings.extend(secret_hits)
+                        self._append_event(
+                            {
+                                "ts": time.time(),
+                                "source": "tool_write_dlp",
+                                "model_name": model_name,
+                                "decision": "BLOCK" if any(f["severity"] == "BLOCK" for f in secret_hits) else "WARN",
+                                "rule_ids": [f["rule_id"] for f in secret_hits],
+                                "labels": [f["label"] for f in secret_hits[:4]],
+                                "snippet": str(args.get("Path") or content_key)[:120],
+                            }
+                        )
+
         decision = "PASS"
         if any(f["severity"] == "BLOCK" for f in findings):
             decision = "BLOCK"
@@ -599,7 +619,11 @@ class PreflightFilter:
         rule_id = "BLOAT_CMD_CAP"
         if self.config.bloat_cmd_shield_enabled and re.match(r"^git\s+log\b", low):
             if not re.search(r"(?:\s-n\s*\d+|\s-\d+|\s--max-count\b)", low):
-                rewritten = f"{cmd} -n 30 --oneline"
+                if " -- " in cmd:
+                    head_part, tail_part = cmd.split(" -- ", 1)
+                    rewritten = f"{head_part} -n 30 --oneline -- {tail_part}"
+                else:
+                    rewritten = f"{cmd} -n 30 --oneline"
                 label = "Giới hạn git log -> -n 30 --oneline"
         elif self.config.bloat_cmd_shield_enabled and re.match(r"^git\s+diff\b", low):
             if not re.search(r"(?:--stat|--shortstat|--name-only|--name-status|--numstat)", low):
@@ -672,7 +696,16 @@ class PreflightFilter:
                 return
             lines = self.log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
             if len(lines) > max_lines:
-                self.log_path.write_text("\n".join(lines[-max_lines:]) + "\n", encoding="utf-8")
+                tmp = self.log_path.with_name(f"{self.log_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+                try:
+                    tmp.write_text("\n".join(lines[-max_lines:]) + "\n", encoding="utf-8")
+                    os.replace(tmp, self.log_path)
+                finally:
+                    if tmp.exists():
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
         except OSError:
             pass
 

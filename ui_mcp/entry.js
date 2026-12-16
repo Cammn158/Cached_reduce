@@ -1,9 +1,11 @@
 import {
-  App,
+  App as McpApp,
+  McpUiOpenLinkResultSchema,
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
-import { z } from "zod";
+import { render } from "preact";
+import { App } from "./src/App.jsx";
 
 function toFileUri(rawPath) {
   const cleaned = String(rawPath || "").trim().replace(/\\/g, "/");
@@ -15,7 +17,7 @@ function toFileUri(rawPath) {
   return `file://${encodeURI(cleaned.startsWith("/") ? cleaned : `/${cleaned}`)}`;
 }
 
-const app = new App({ name: "KenShield Defender", version: "3.0.0" }, {});
+const mcp = new McpApp({ name: "KenShield Defender", version: "3.1.0" }, {});
 const stateListeners = [];
 let pendingInitialState = null;
 
@@ -26,8 +28,8 @@ function applyHostTheme(ctx) {
 }
 
 // Register handlers BEFORE connect() so no initial notification is missed.
-app.ontoolinput = () => {};
-app.ontoolresult = (result) => {
+mcp.ontoolinput = () => {};
+mcp.ontoolresult = (result) => {
   const data = result?.structuredContent;
   if (data && typeof data === "object" && data.settings) {
     pendingInitialState = data;
@@ -38,16 +40,16 @@ app.ontoolresult = (result) => {
     }
   }
 };
-app.onhostcontextchanged = (ctx) => applyHostTheme(ctx);
+mcp.onhostcontextchanged = (ctx) => applyHostTheme(ctx);
 
-const connectPromise = app.connect().then(() => {
-  applyHostTheme(app.getHostContext());
-  return app.getHostCapabilities();
+const connectPromise = mcp.connect().then(() => {
+  applyHostTheme(mcp.getHostContext());
+  return mcp.getHostCapabilities();
 });
 
 async function callToolStructured(name, args = {}) {
   await connectPromise;
-  const res = await app.callServerTool({ name, arguments: args });
+  const res = await mcp.callServerTool({ name, arguments: args });
   return res?.structuredContent ?? {};
 }
 
@@ -82,12 +84,9 @@ window.__MCP_HUD_BRIDGE__ = {
   ready: () => connectPromise,
   onStatePush: (fn) => {
     stateListeners.push(fn);
-    if (pendingInitialState) {
-      fn(pendingInitialState);
-    }
+    if (pendingInitialState) fn(pendingInitialState);
   },
-  pollState: (includeMiss = false) =>
-    callToolStructured("hud_poll_state", { include_miss_reasons: includeMiss }),
+  pollState: (includeMiss = false) => callToolStructured("hud_poll_state", { include_miss_reasons: includeMiss }),
   postApi: async (url, body = {}) => {
     const { path } = parseQuery(url);
     const handler = POST_ROUTE_MAP[path];
@@ -119,11 +118,11 @@ window.__MCP_HUD_BRIDGE__ = {
     }
     return { ok: false, error: `Unsupported GET route: ${path}` };
   },
-  canSendMessage: () => Boolean(app.getHostCapabilities()?.message),
-  canUpdateModelContext: () => Boolean(app.getHostCapabilities()?.updateModelContext),
+  canSendMessage: () => Boolean(mcp.getHostCapabilities()?.message),
+  canUpdateModelContext: () => Boolean(mcp.getHostCapabilities()?.updateModelContext),
   openNewSessionWithHandoff: async (markdown) => {
     await connectPromise;
-    const res = await app.sendMessage({
+    const res = await mcp.sendMessage({
       role: "user",
       content: [{ type: "text", text: markdown }],
       _meta: { "com.google.antigravity/message": { target: "new" } },
@@ -133,14 +132,14 @@ window.__MCP_HUD_BRIDGE__ = {
   },
   sendPromptToCurrentSession: async (text) => {
     await connectPromise;
-    return app.sendMessage({
+    return mcp.sendMessage({
       role: "user",
       content: [{ type: "text", text }],
     });
   },
   attachDiagnosticContext: async (text) => {
     await connectPromise;
-    return app.updateModelContext({
+    return mcp.updateModelContext({
       content: [{ type: "text", text }],
     });
   },
@@ -149,12 +148,12 @@ window.__MCP_HUD_BRIDGE__ = {
     const uri = toFileUri(absPath);
     if (!uri) return false;
     try {
-      const res = await app.request(
+      const res = await mcp.request(
         {
           method: "com.google.antigravity/toggle-aux-pane",
           params: { tabType: "fileView", uri },
         },
-        z.object({ isError: z.boolean().optional() }).passthrough(),
+        McpUiOpenLinkResultSchema,
       );
       return !res?.isError;
     } catch (_) {
@@ -163,5 +162,7 @@ window.__MCP_HUD_BRIDGE__ = {
   },
 };
 
-// Boot the shared HUD UI right after bridge registration.
-await import("../static/app.js");
+const root = document.getElementById("root");
+if (root) {
+  render(<App />, root);
+}

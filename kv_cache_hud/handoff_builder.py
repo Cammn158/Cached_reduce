@@ -262,6 +262,18 @@ def build_handoff_prompt(
         for item in sym_entries:
             lines.append(f"  - `{item['file']}`: {', '.join(item['symbols'])}")
 
+    if candidate_files and ledger.workspace_path and Path(ledger.workspace_path).is_dir():
+        from .code_graph import query_graph_impact
+
+        impact = query_graph_impact(Path(ledger.workspace_path), candidate_files[-1], max_hops=2, max_items=6)
+        if impact.get("ok"):
+            deps = [d["file"] for d in (impact.get("dependents") or [])[:4]]
+            tests = list(impact.get("related_tests") or [])[:4]
+            if deps:
+                lines.append(f"- **Tệp chịu ảnh hưởng (1-hop graph):** {', '.join(f'`{d}`' for d in deps)}")
+            if tests:
+                lines.append(f"- **Tests liên quan cần chạy:** {', '.join(f'`{t}`' for t in tests)}")
+
     sec_num = 4
     todos = collect_pending_checklist_items(ledger)
     if todos:

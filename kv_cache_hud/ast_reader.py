@@ -388,6 +388,27 @@ def read_symbol(
     }
 
 
+_SKELETON_SKIP_FILES = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "Cargo.lock",
+    "poetry.lock",
+    "hud_snapshot.json",
+    "hud_settings.json",
+    "filter_events.jsonl",
+    "hook_events.jsonl",
+    ".DS_Store",
+    "Thumbs.db",
+}
+_SKELETON_SKIP_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svg",
+    ".pyc", ".pyo", ".so", ".dll", ".exe", ".bin", ".o", ".obj", ".a",
+    ".zip", ".tar", ".gz", ".7z", ".whl", ".pdf", ".mp4", ".mp3", ".wav",
+    ".log", ".tmp", ".bak", ".map",
+}
+
+
 def build_repo_skeleton(
     workspace_path: Path,
     max_depth: int = 3,
@@ -399,36 +420,64 @@ def build_repo_skeleton(
 
     stack = detect_workspace_stack(root)
     lines: List[str] = [f"# Static Workspace Skeleton: {root.name} ({stack})"]
+
+    def _list_filtered(cur: Path) -> List[Path]:
+        try:
+            raw = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError:
+            return []
+        kept: List[Path] = []
+        for child in raw:
+            name = child.name
+            if child.is_dir():
+                if name in _SKIP_DIRS or name.endswith(".egg-info"):
+                    continue
+                if name.startswith(".") and name not in (".agents", ".github"):
+                    continue
+                kept.append(child)
+            else:
+                if name in _SKELETON_SKIP_FILES or child.suffix.lower() in _SKELETON_SKIP_EXTS:
+                    continue
+                kept.append(child)
+        return kept
+
+    # Level-by-level (BFS) allocation so the first top-level directory never monopolizes the cap.
+    selected: Dict[Path, List[Path]] = {}
+    queue: List[Tuple[Path, int]] = [(root, 1)]
     count = 0
     truncated = False
 
-    def _walk(cur: Path, depth: int) -> None:
-        nonlocal count, truncated
-        if depth > max_depth or count >= max_entries:
-            return
-        try:
-            children = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
-        except OSError:
-            return
+    while queue:
+        cur, depth = queue.pop(0)
+        if depth > max_depth:
+            continue
+        children = _list_filtered(cur)
+        chosen: List[Path] = []
         for child in children:
-            name = child.name
-            if name in _SKIP_DIRS or name.endswith(".egg-info"):
-                continue
-            if child.is_dir() and name.startswith(".") and name not in (".agents", ".github"):
-                continue
             if count >= max_entries:
                 truncated = True
-                return
-            indent = "  " * (depth - 1)
-            if child.is_dir():
-                lines.append(f"{indent}{name}/")
-                count += 1
-                _walk(child, depth + 1)
-            else:
-                lines.append(f"{indent}{name}")
-                count += 1
+                break
+            chosen.append(child)
+            count += 1
+            if child.is_dir() and depth < max_depth:
+                queue.append((child, depth + 1))
+        if chosen:
+            selected[cur] = chosen
+        if count >= max_entries:
+            if queue:
+                truncated = True
+            break
 
-    _walk(root, 1)
+    def _emit(cur: Path, depth: int) -> None:
+        indent = "  " * (depth - 1)
+        for child in selected.get(cur, []):
+            if child.is_dir():
+                lines.append(f"{indent}{child.name}/")
+                _emit(child, depth + 1)
+            else:
+                lines.append(f"{indent}{child.name}")
+
+    _emit(root, 1)
     if truncated:
         lines.append(f"... (capped at {max_entries} entries)")
 
