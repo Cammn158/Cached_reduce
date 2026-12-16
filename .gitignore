@@ -3,6 +3,8 @@ __pycache__/
 *$py.class
 .venv/
 venv/
+.pytest_cache/
+.mypy_cache/
 hud_settings.json
 ui_mcp/node_modules/
 ui_mcp/dist/
@@ -11,7 +13,11 @@ hook_events.jsonl
 filter_rules.json
 filter_events.jsonl
 hud_launcher.log
+conv_state/
+code_graphs/
+cmd_logs/
 *.tmp
+*.bak
 tests/_tmp*
 *.lnk
 .DS_Store
