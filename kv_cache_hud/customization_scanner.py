@@ -29,13 +29,20 @@ def default_gemini_config_dir() -> Path:
 
 
 def resolve_console_python() -> str:
-    exe = Path(sys.executable)
-    if exe.name.lower() == "pythonw.exe":
-        sibling = exe.with_name("python.exe")
-        if sibling.exists():
-            return str(sibling)
-    found = shutil.which("python")
-    return found or str(exe)
+    raw = (sys.executable or "").strip()
+    if raw:
+        exe = Path(raw)
+        if exe.name.lower() == "pythonw.exe":
+            sibling = exe.with_name("python.exe")
+            if sibling.is_file():
+                return str(sibling)
+        if exe.is_file():
+            return str(exe)
+    for name in ("python", "python3"):
+        found = shutil.which(name)
+        if found and "windowsapps" not in found.lower():
+            return found
+    return raw or shutil.which("python") or shutil.which("python3") or "python"
 
 
 def _estimate_tokens(text: str) -> int:
@@ -139,25 +146,33 @@ def _read_hooks_file(path: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     return raw, summary
 
 
-def _read_mcp_server_names(path: Path) -> List[str]:
+def _read_mcp_servers_meta(path: Path) -> Dict[str, Dict[str, Any]]:
     if not path.is_file():
-        return []
+        return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return []
+        return {}
     if not isinstance(raw, dict):
-        return []
+        return {}
     servers = raw.get("mcpServers") if isinstance(raw.get("mcpServers"), dict) else raw
     if not isinstance(servers, dict):
-        return []
-    return sorted(str(k) for k in servers.keys())
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for k, v in servers.items():
+        spec = v if isinstance(v, dict) else {}
+        out[str(k)] = {
+            "eager": bool(spec.get("eager") or spec.get("alwaysLoad") or spec.get("loadingMode") == "eager"),
+        }
+    return out
 
 
 def _audit_mcp_schemas(
     agy_dir: Path,
     configured_servers: List[str],
-) -> Tuple[List[Dict[str, Any]], int]:
+    eager_servers: Optional[set[str]] = None,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    eager_set = {s.lower() for s in (eager_servers or set())}
     breakdown: List[Dict[str, Any]] = []
     measured_names: set[str] = set()
     mcp_dir = agy_dir / "mcp"
@@ -166,26 +181,38 @@ def _audit_mcp_schemas(
             if not child.is_dir():
                 continue
             tool_files = sorted(child.glob("*.json"))
-            total_bytes = 0
+            schema_bytes = 0
+            tool_names: List[str] = []
             for tf in tool_files:
+                tool_names.append(tf.stem)
                 try:
-                    total_bytes += tf.stat().st_size
+                    schema_bytes += tf.stat().st_size
                 except OSError:
                     continue
+            instr_bytes = 0
             instr_file = child / "instructions.md"
             if instr_file.is_file():
                 try:
-                    total_bytes += instr_file.stat().st_size
+                    instr_bytes = instr_file.stat().st_size
                 except OSError:
-                    pass
-            est_toks = max(1, total_bytes // 4) if total_bytes > 0 else 0
+                    instr_bytes = 0
+
+            disk_schema_tokens = max(1, (schema_bytes + instr_bytes) // 4) if (schema_bytes + instr_bytes) > 0 else 0
+            # Antigravity Lazy MCP servers inject only tool names into <mcp_servers>, not full JSON schemas per turn.
+            listing_text = f"# {child.name}\nLazy:\n" + "\n".join(tool_names)
+            lazy_per_turn_tokens = _estimate_tokens(listing_text) if tool_names else 0
+            is_eager = child.name.lower() in eager_set
+            per_turn_tokens = disk_schema_tokens if is_eager else lazy_per_turn_tokens
+
             measured_names.add(child.name.lower())
             breakdown.append(
                 {
                     "server": child.name,
                     "tool_count": len(tool_files),
-                    "est_tokens": est_toks,
-                    "source": "measured",
+                    "loading_mode": "eager" if is_eager else "lazy",
+                    "est_tokens": per_turn_tokens,
+                    "lazy_disk_tokens": 0 if is_eager else disk_schema_tokens,
+                    "source": "measured_eager" if is_eager else "measured_lazy_listing",
                 }
             )
 
@@ -197,14 +224,20 @@ def _audit_mcp_schemas(
             {
                 "server": srv,
                 "tool_count": 0,
-                "est_tokens": 350,
-                "source": "estimated",
+                "loading_mode": "unknown",
+                "est_tokens": 0,
+                "lazy_disk_tokens": 0,
+                "source": "unmeasured_config_only",
             }
         )
 
-    breakdown.sort(key=lambda x: (int(x["est_tokens"]), int(x["tool_count"])), reverse=True)
-    total_mcp_tokens = sum(int(item["est_tokens"]) for item in breakdown)
-    return breakdown, total_mcp_tokens
+    breakdown.sort(
+        key=lambda x: (int(x["est_tokens"]), int(x["lazy_disk_tokens"]), int(x["tool_count"])),
+        reverse=True,
+    )
+    total_per_turn_tokens = sum(int(item["est_tokens"]) for item in breakdown)
+    total_lazy_disk_tokens = sum(int(item["lazy_disk_tokens"]) for item in breakdown)
+    return breakdown, total_per_turn_tokens, total_lazy_disk_tokens
 
 
 def scan_customizations(
@@ -228,20 +261,36 @@ def scan_customizations(
     global_hooks_raw, global_hooks = _read_hooks_file(global_hooks_path)
     hooks_list.extend(global_hooks)
 
-    mcp_servers.extend(_read_mcp_server_names(cfg_dir / "mcp_config.json"))
+    global_mcp_meta = _read_mcp_servers_meta(cfg_dir / "mcp_config.json")
+    mcp_servers.extend(global_mcp_meta.keys())
+    eager_servers: set[str] = {k for k, v in global_mcp_meta.items() if v.get("eager")}
 
+    plugin_hud_hook_spec: Optional[Dict[str, Any]] = None
+    plugin_hud_hooks_path: Optional[Path] = None
     plugins_dir = cfg_dir / "plugins"
     if plugins_dir.is_dir():
         for pdir in sorted(plugins_dir.iterdir()):
             if not pdir.is_dir():
                 continue
-            p_rule = _scan_rule_file(pdir / "rules" / "AGENTS.md", scope=f"plugin:{pdir.name}", default_trigger="always_on")
-            if p_rule:
-                rules.append(p_rule)
-            for srv_name in _read_mcp_server_names(pdir / "mcp_config.json"):
+            p_rules_dir = pdir / "rules"
+            if p_rules_dir.is_dir():
+                for md in sorted(p_rules_dir.glob("*.md")):
+                    p_rule = _scan_rule_file(md, scope=f"plugin:{pdir.name}", default_trigger="always_on")
+                    if p_rule:
+                        rules.append(p_rule)
+            skills.extend(_scan_skills_dir(pdir / "skills", scope=f"plugin:{pdir.name}"))
+            p_hooks_path = pdir / "hooks.json"
+            p_hooks_raw, p_hooks = _read_hooks_file(p_hooks_path)
+            hooks_list.extend(p_hooks)
+            if pdir.name == "kv-cache-hud" and isinstance(p_hooks_raw.get(HUD_HOOK_KEY), dict):
+                plugin_hud_hook_spec = p_hooks_raw[HUD_HOOK_KEY]
+                plugin_hud_hooks_path = p_hooks_path
+            for srv_name, srv_meta in _read_mcp_servers_meta(pdir / "mcp_config.json").items():
                 qualified = f"{pdir.name}_{srv_name}"
                 if qualified not in mcp_servers:
                     mcp_servers.append(qualified)
+                if srv_meta.get("eager"):
+                    eager_servers.add(qualified)
 
     has_workspace_model_rule = False
     ws_str = ""
@@ -265,12 +314,16 @@ def scan_customizations(
             skills.extend(_scan_skills_dir(adir / "skills", scope="workspace"))
             _, ws_hooks = _read_hooks_file(adir / "hooks.json")
             hooks_list.extend(ws_hooks)
-            for srv_name in _read_mcp_server_names(adir / "mcp_config.json"):
+            for srv_name, srv_meta in _read_mcp_servers_meta(adir / "mcp_config.json").items():
                 if srv_name not in mcp_servers:
                     mcp_servers.append(srv_name)
+                if srv_meta.get("eager"):
+                    eager_servers.add(srv_name)
 
     mcp_servers = sorted(set(mcp_servers))
-    mcp_breakdown, mcp_schema_tokens = _audit_mcp_schemas(agy_dir, mcp_servers)
+    mcp_breakdown, mcp_schema_tokens, mcp_lazy_disk_tokens = _audit_mcp_schemas(
+        agy_dir, mcp_servers, eager_servers=eager_servers
+    )
 
     always_on_tokens = sum(r["est_tokens"] for r in rules if r["always_on"])
     skill_meta_tokens = sum(s["meta_tokens"] for s in skills)
@@ -305,16 +358,23 @@ def scan_customizations(
             )
     for item in mcp_breakdown:
         if int(item["est_tokens"]) >= 1500 or int(item["tool_count"]) >= 10:
+            is_lazy = item.get("loading_mode") == "lazy"
+            msg = (
+                f"MCP Lazy `{item['server']}` ({item['tool_count']} tools) chiếm ~{item['est_tokens']:,} tok tên tool/lượt "
+                f"(và ~{item['lazy_disk_tokens']:,} tok schema trên đĩa khi gọi on-demand)."
+                if is_lazy
+                else (
+                    f"MCP `{item['server']}` ({item['tool_count']} tools) chiếm ~{item['est_tokens']:,} tok schema nền mỗi turn. "
+                    "Tắt nếu không dùng trong workspace này."
+                )
+            )
             shadow_findings.append(
                 {
                     "code": "MCP_SCHEMA_TAX",
                     "severity": "warn",
                     "target": str(item["server"]),
                     "tokens": int(item["est_tokens"]),
-                    "message": (
-                        f"MCP `{item['server']}` ({item['tool_count']} tools) chiếm ~{item['est_tokens']:,} tok schema nền mỗi turn. "
-                        "Tắt nếu không dùng trong workspace này."
-                    ),
+                    "message": msg,
                 }
             )
 
@@ -322,6 +382,7 @@ def scan_customizations(
         "always_on_rules_tokens": always_on_tokens,
         "skill_meta_tokens": skill_meta_tokens,
         "mcp_schema_tokens": mcp_schema_tokens,
+        "mcp_lazy_disk_tokens": mcp_lazy_disk_tokens,
         "total_shadow_tax_tokens": total_shadow_tax,
         "tax_per_1000_steps": total_shadow_tax * 1000,
         "mcp_breakdown": mcp_breakdown,
@@ -329,7 +390,15 @@ def scan_customizations(
         "high_tax_warning": total_shadow_tax > 4000,
     }
 
-    hud_hook_spec = global_hooks_raw.get(HUD_HOOK_KEY) if isinstance(global_hooks_raw, dict) else None
+    global_hud_spec = global_hooks_raw.get(HUD_HOOK_KEY) if isinstance(global_hooks_raw, dict) else None
+    if isinstance(plugin_hud_hook_spec, dict):
+        hud_hook_spec = plugin_hud_hook_spec
+        hud_hooks_path_out = str(plugin_hud_hooks_path)
+        managed_by_plugin = True
+    else:
+        hud_hook_spec = global_hud_spec
+        hud_hooks_path_out = str(global_hooks_path)
+        managed_by_plugin = False
     hud_hook_installed = isinstance(hud_hook_spec, dict)
     hud_hook_enabled = bool(hud_hook_spec.get("enabled", True)) if hud_hook_installed else False
     hud_tool_guard = bool(hud_hook_spec.get("PreToolUse")) if hud_hook_installed else False
@@ -344,6 +413,7 @@ def scan_customizations(
         "always_on_tokens": always_on_tokens,
         "skill_meta_tokens": skill_meta_tokens,
         "mcp_schema_tokens": mcp_schema_tokens,
+        "mcp_lazy_disk_tokens": mcp_lazy_disk_tokens,
         "total_fixed_overhead_tokens": always_on_tokens + skill_meta_tokens,
         "shadow_tax": shadow_tax,
         "overhead_warning": total_shadow_tax > 2500,
@@ -353,7 +423,8 @@ def scan_customizations(
             "installed": hud_hook_installed,
             "enabled": hud_hook_enabled,
             "tool_guard": hud_tool_guard,
-            "hooks_path": str(global_hooks_path),
+            "managed_by_plugin": managed_by_plugin,
+            "hooks_path": hud_hooks_path_out,
         },
         "claude_hook_snippet": build_claude_hook_snippet(),
     }
@@ -365,21 +436,21 @@ _TOOL_HOOK_MATCHER = (
 )
 
 
-def _build_hook_command(event: str, port: int = 3380) -> str:
+def _build_hook_command(event: str) -> str:
     py_exe = resolve_console_python()
     proj = str(project_root_dir())
     if sys.platform == "win32":
-        return f'cd /d "{proj}" && "{py_exe}" -m kv_cache_hud.hook_gate --event {event} --port {port}'
-    return f'cd "{proj}" && "{py_exe}" -m kv_cache_hud.hook_gate --event {event} --port {port}'
+        return f'set "PYTHONPATH={proj}" && set "PYTHONUTF8=1" && "{py_exe}" -m kv_cache_hud.hook_gate --event {event}'
+    return f'PYTHONPATH="{proj}" PYTHONUTF8=1 "{py_exe}" -m kv_cache_hud.hook_gate --event {event}'
 
 
-def build_claude_hook_snippet(port: int = 3380) -> str:
+def build_claude_hook_snippet() -> str:
     py_exe = resolve_console_python()
     proj = str(project_root_dir())
     cmd = (
-        f'cd /d "{proj}" && "{py_exe}" -m kv_cache_hud.hook_gate --client claude --event UserPromptSubmit --port {port}'
+        f'set "PYTHONPATH={proj}" && set "PYTHONUTF8=1" && "{py_exe}" -m kv_cache_hud.hook_gate --client claude --event UserPromptSubmit'
         if sys.platform == "win32"
-        else f'cd "{proj}" && "{py_exe}" -m kv_cache_hud.hook_gate --client claude --event UserPromptSubmit --port {port}'
+        else f'PYTHONPATH="{proj}" PYTHONUTF8=1 "{py_exe}" -m kv_cache_hud.hook_gate --client claude --event UserPromptSubmit'
     )
     snippet = {
         "hooks": {
@@ -403,7 +474,6 @@ def install_or_toggle_hud_hooks(
     enabled: bool = True,
     include_tool_guard: bool = True,
     remove: bool = False,
-    port: int = 3380,
     hooks_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     target = hooks_path or (default_gemini_config_dir() / "hooks.json")
@@ -427,8 +497,20 @@ def install_or_toggle_hud_hooks(
         if hooks_path is None and enabled:
             plugin_hooks = default_gemini_config_dir() / "plugins" / "kv-cache-hud" / "hooks.json"
             if plugin_hooks.is_file():
-                # Avoid double-firing hooks when the Antigravity plugin already ships hooks.json.
+                # Avoid double-firing hooks when the Antigravity plugin already ships hooks.json; persist cleanup.
+                had_dup = HUD_HOOK_KEY in existing
                 existing.pop(HUD_HOOK_KEY, None)
+                if had_dup and target.is_file():
+                    try:
+                        tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+                        try:
+                            tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                            os.replace(tmp, target)
+                        finally:
+                            if tmp.exists():
+                                tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 return {
                     "ok": True,
                     "message": (
@@ -446,28 +528,28 @@ def install_or_toggle_hud_hooks(
             "SessionStart": [
                 {
                     "type": "command",
-                    "command": _build_hook_command("SessionStart", port=port),
+                    "command": _build_hook_command("SessionStart"),
                     "timeout": 5,
                 }
             ],
             "PreInvocation": [
                 {
                     "type": "command",
-                    "command": _build_hook_command("PreInvocation", port=port),
+                    "command": _build_hook_command("PreInvocation"),
                     "timeout": 5,
                 }
             ],
             "PostInvocation": [
                 {
                     "type": "command",
-                    "command": _build_hook_command("PostInvocation", port=port),
+                    "command": _build_hook_command("PostInvocation"),
                     "timeout": 5,
                 }
             ],
             "Stop": [
                 {
                     "type": "command",
-                    "command": _build_hook_command("Stop", port=port),
+                    "command": _build_hook_command("Stop"),
                     "timeout": 5,
                 }
             ],
@@ -479,7 +561,7 @@ def install_or_toggle_hud_hooks(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": _build_hook_command("PreToolUse", port=port),
+                            "command": _build_hook_command("PreToolUse"),
                             "timeout": 5,
                         }
                     ],
@@ -491,7 +573,7 @@ def install_or_toggle_hud_hooks(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": _build_hook_command("PostToolUse", port=port),
+                            "command": _build_hook_command("PostToolUse"),
                             "timeout": 5,
                         }
                     ],

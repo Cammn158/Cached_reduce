@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "plugin_version": "3.1.0",
+  "generated_at": "2026-12-17T03:42:15.277209+00:00",
+  "zero_llm_notice": "Offline deterministic fixtures only — zero external LLM API calls.",
+  "suites": {
+    "ast_code_graph": {
+      "edge_precision_pct": 100.0,
+      "edge_recall_pct": 100.0,
+      "missed_dependency_rate_pct": 0.0,
+      "parse_coverage_pct": 93.3,
+      "indexed_files": 14,
+      "skipped_oversized": 1,
+      "go_false_import_count": 0,
+      "root_test_detected": true,
+      "cold_index_ms": 50.42,
+      "warm_index_ms": 22.64,
+      "warm_reused_files": 14,
+      "peak_ram_kb": 55.7
+    },
+    "dlp_preflight": {
+      "secret_cases": 7,
+      "secret_recall_pct": 100.0,
+      "benign_cases": 5,
+      "false_positive_rate_pct": 0.0,
+      "avg_eval_ms": 0.26
+    },
+    "cmd_filter": {
+      "log_suites": 6,
+      "error_retention_pct": 100.0,
+      "exit_code_preserved_pct": 100.0,
+      "avg_compression_ratio": 0.737
+    },
+    "handoff_builder": {
+      "requirement_retention_pct": 100.0,
+      "constraint_retention_pct": 100.0,
+      "modified_file_retention_pct": 100.0,
+      "unresolved_failure_retention_pct": 100.0,
+      "resolved_failure_filtered": true,
+      "secret_leak_count": 0,
+      "handoff_chars": 1850
+    },
+    "ipc_hooks": {
+      "concurrent_workers": 8,
+      "lost_updates": 0,
+      "hook_cycles": 20,
+      "hook_p50_ms": 41.97,
+      "hook_p95_ms": 57.59,
+      "under_5s_budget": true
+    }
+  }
+}

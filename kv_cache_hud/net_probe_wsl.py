@@ -9,7 +9,7 @@ _RE_RTT = re.compile(r"\brtt:(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)")
 _RE_BYTES_ACKED = re.compile(r"\bbytes_acked:(\d+)")
 _RE_BYTES_RCVD = re.compile(r"\bbytes_received:(\d+)")
 _RE_RETRANS = re.compile(r"\bretrans:(\d+)/(\d+)")
-_RE_PORT_443 = re.compile(r"(\S+):(\d+)\s+(\S+):443\b")
+_RE_PORT_443 = re.compile(r"(?:^|\s)\[?([^\s\[\]]+)\]?:(\d+)\s+\[?([^\s\[\]]+)\]?:443(?=\s|$)")
 
 
 @dataclass
@@ -24,12 +24,12 @@ def parse_wsl_list_output(raw_bytes: bytes) -> List[WslDistro]:
     if not raw_bytes:
         return []
     if b"\x00" in raw_bytes:
-        text = raw_bytes.decode("utf-16-le", errors="ignore")
+        text = raw_bytes.decode("utf-16-le", errors="ignore").lstrip("\ufeff")
     else:
-        text = raw_bytes.decode("utf-8", errors="ignore")
+        text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
     distros: List[WslDistro] = []
     for line in text.splitlines():
-        s = line.strip()
+        s = line.strip().lstrip("\ufeff")
         if not s or s.upper().startswith("NAME"):
             continue
         is_def = s.startswith("*")
@@ -49,7 +49,12 @@ def parse_ss_tin_output(text: str) -> List[Dict[str, object]]:
         line = lines[idx]
         m = _RE_PORT_443.search(line)
         if m:
-            detail = lines[idx + 1] if idx + 1 < len(lines) else ""
+            has_detail = (
+                idx + 1 < len(lines)
+                and bool(lines[idx + 1][:1].isspace())
+                and _RE_PORT_443.search(lines[idx + 1]) is None
+            )
+            detail = lines[idx + 1] if has_detail else ""
             rtt_m = _RE_RTT.search(detail)
             ack_m = _RE_BYTES_ACKED.search(detail)
             rcv_m = _RE_BYTES_RCVD.search(detail)
@@ -66,7 +71,7 @@ def parse_ss_tin_output(text: str) -> List[Dict[str, object]]:
                     "retrans": int(ret_m.group(2)) if ret_m else 0,
                 }
             )
-            idx += 2
+            idx += 2 if has_detail else 1
             continue
         idx += 1
     return sockets

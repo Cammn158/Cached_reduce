@@ -19,24 +19,51 @@ def compute_context_hygiene(
             "noise_ratio_pct": 0.0,
             "rot_warning": False,
             "reasons": [],
-            "recommendation": "Ngữ cảnh sạch, sẵn sàng suy luận tối ưu.",
+            "recommendation": "Ngữ cảnh gọn, sẵn sàng dùng tiếp KV Cache.",
+            "factors": {
+                "compaction_detected": False,
+                "post_compaction_steps": 0,
+                "post_compaction_noise_ratio_pct": 0.0,
+                "bloat_steps": 0,
+                "miss_count": 0,
+                "context_tokens": 0,
+                "doom_loop_breaks": int(doom_loop_breaks),
+                "dup_read_blocks": int(dup_read_blocks),
+                "provenance": "heuristic_context_pressure_index",
+            },
         }
 
-    cur_ctx = ledger.steps[-1].context_tokens
-    step_count = len(ledger.steps)
-    bloat_steps = [st for st in ledger.steps if st.is_bloat]
+    steps = ledger.steps
+    compaction_idx = 0
+    for i in range(1, len(steps)):
+        prev_ctx = steps[i - 1].context_tokens
+        cur = steps[i]
+        if cur.delta_context < -25_000 or (prev_ctx > 0 and cur.context_tokens < prev_ctx * 0.60):
+            compaction_idx = i
+
+    post_steps = steps[compaction_idx:]
+    compaction_detected = compaction_idx > 0
+    cur_ctx = post_steps[-1].context_tokens
+    step_count = len(post_steps)
+    bloat_pool = post_steps[1:] if compaction_detected else post_steps
+    bloat_steps = [st for st in bloat_pool if st.is_bloat]
     bloat_tokens = sum(max(0, st.delta_context) for st in bloat_steps)
     noise_ratio_pct = round(min(100.0, (bloat_tokens / max(1, cur_ctx)) * 100.0), 1) if cur_ctx > 0 else 0.0
+    miss_count = (
+        sum(1 for st in post_steps[1:] if st.is_cache_miss)
+        if compaction_detected
+        else max(ledger.cache_miss_count, sum(1 for st in post_steps if st.is_cache_miss))
+    )
 
     score = 100
     reasons: List[str] = []
 
     if cur_ctx >= 250_000:
         score -= 28
-        reasons.append(f"Ngữ cảnh rất nặng ({cur_ctx // 1000}k tok) — nguy cơ Lost-in-the-Middle cao")
+        reasons.append(f"Ngữ cảnh rất lớn ({cur_ctx // 1000}k tok) — chi phí nạp lại khi rớt cache rất cao")
     elif cur_ctx >= 160_000:
         score -= 18
-        reasons.append(f"Ngữ cảnh lớn ({cur_ctx // 1000}k tok) bắt đầu làm loãng độ tập trung")
+        reasons.append(f"Ngữ cảnh lớn ({cur_ctx // 1000}k tok) — tăng chi phí mỗi lượt hoặc khi tái tạo prefix")
     elif cur_ctx >= 100_000:
         score -= 8
         reasons.append(f"Ngữ cảnh đã vượt {cur_ctx // 1000}k tok")
@@ -44,16 +71,16 @@ def compute_context_hygiene(
     if bloat_steps:
         bloat_pen = min(30, len(bloat_steps) * 7 + int(noise_ratio_pct // 10) * 3)
         score -= bloat_pen
-        reasons.append(f"{len(bloat_steps)} bước bloat (~{noise_ratio_pct:.0f}% ngữ cảnh từ các lần nạp lớn)")
+        reasons.append(f"{len(bloat_steps)} bước nạp lớn (~{noise_ratio_pct:.0f}% ngữ cảnh sau nén)")
 
-    if ledger.cache_miss_count > 0:
-        miss_pen = min(18, ledger.cache_miss_count * 5)
+    if miss_count > 0:
+        miss_pen = min(18, miss_count * 5)
         score -= miss_pen
-        reasons.append(f"Rớt KV Cache {ledger.cache_miss_count} lần trong phiên")
+        reasons.append(f"Rớt KV Cache {miss_count} lần trong cửa sổ ngữ cảnh hiện tại")
 
     if doom_loop_breaks > 0:
         score -= min(25, doom_loop_breaks * 10)
-        reasons.append(f"Dính vòng lặp lỗi ({doom_loop_breaks} lần phanh Doom-Loop)")
+        reasons.append(f"Lặp lỗi công cụ ({doom_loop_breaks} lần phanh Doom-Loop)")
 
     if dup_read_blocks > 0:
         score -= min(12, dup_read_blocks * 4)
@@ -61,21 +88,21 @@ def compute_context_hygiene(
 
     if step_count >= 45:
         score -= 10
-        reasons.append(f"Chuỗi hội thoại dài ({step_count} bước LLM)")
+        reasons.append(f"Chuỗi hội thoại dài ({step_count} bước sau nén)")
 
     score = max(0, min(100, score))
     if score >= 80:
         grade = "CLEAN"
-        rec = "Ngữ cảnh gọn và sạch, giữ phiên để tận dụng KV Cache."
+        rec = "Ngữ cảnh gọn, giữ phiên để tận dụng KV Cache."
     elif score >= 60:
         grade = "FAIR"
-        rec = "Ngữ cảnh bắt đầu có nhiễu; ưu tiên dùng code_outline/read_symbol cho các bước kế tiếp."
+        rec = "Ngữ cảnh bắt đầu nặng; ưu tiên code_outline/read_symbol cho các bước kế tiếp."
     elif score >= 40:
         grade = "NOISY"
-        rec = "Context Rot mức trung bình — nên hoàn tất tác vụ hiện tại rồi Smart Handoff sang phiên sạch."
+        rec = "Áp lực ngữ cảnh mức trung bình — cân nhắc Smart Handoff sang phiên gọn hơn sau tác vụ hiện tại."
     else:
         grade = "ROTTING"
-        rec = "Ngữ cảnh bị nhiễu nặng (Context Rot) làm giảm trí tuệ suy luận — cắt phiên bằng Smart Handoff ngay kể cả khi TTL còn ấm."
+        rec = "Áp lực phình/nhiễu ngữ cảnh cao theo heuristic — khuyến nghị Smart Handoff sang phiên sạch để giảm chi phí token."
 
     return {
         "score": score,
@@ -84,6 +111,17 @@ def compute_context_hygiene(
         "rot_warning": score < 55,
         "reasons": reasons[:5],
         "recommendation": rec,
+        "factors": {
+            "compaction_detected": compaction_detected,
+            "post_compaction_steps": step_count,
+            "post_compaction_noise_ratio_pct": noise_ratio_pct,
+            "bloat_steps": len(bloat_steps),
+            "miss_count": miss_count,
+            "context_tokens": cur_ctx,
+            "doom_loop_breaks": int(doom_loop_breaks),
+            "dup_read_blocks": int(dup_read_blocks),
+            "provenance": "heuristic_context_pressure_index",
+        },
     }
 
 
@@ -92,8 +130,8 @@ def build_cost_analytics(
     now: float,
     days: int = 7,
 ) -> Dict[str, Any]:
-    """Computes 7-day Burn-Rate by tier and Top File/Tool Fresh Input attribution."""
-    cutoff_ts = now - (days * 86400.0)
+    """Computes burn-rate by tier and causal prev-step Tool/File attribution within `days`."""
+    cutoff_ts = now - (days * 86400.0) if days > 0 else 0.0
     daily_map: Dict[str, Dict[str, Any]] = {}
     tier_totals: Dict[str, Dict[str, Any]] = {}
     file_costs: Dict[str, Dict[str, Any]] = {}
@@ -107,7 +145,10 @@ def build_cost_analytics(
             if sidx >= 0:
                 actions_by_step.setdefault(sidx, []).append(act)
 
-        for st in ledger.steps:
+        for idx, st in enumerate(ledger.steps):
+            if cutoff_ts > 0.0 and st.timestamp < cutoff_ts:
+                continue
+
             tier = classify_model_tier(st.model)
             t_bucket = tier_totals.setdefault(
                 tier,
@@ -125,34 +166,37 @@ def build_cost_analytics(
             if st.is_cache_miss:
                 t_bucket["miss_count"] += 1
 
-            if not st.is_cache_miss and st.input_tokens > 0:
+            is_warm_followup = idx > 0 and st.llm_step_num > 1 and st.cache_read_tokens > 0
+            if is_warm_followup and not st.is_cache_miss and st.input_tokens > 0:
                 step_fresh_deltas.append(st.input_tokens)
 
-            if st.timestamp >= cutoff_ts:
-                day_key = datetime.fromtimestamp(st.timestamp).strftime("%Y-%m-%d")
-                d_bucket = daily_map.setdefault(
-                    day_key,
-                    {
-                        "date": day_key,
-                        "steps": 0,
-                        "fresh_tokens": 0,
-                        "cache_read_tokens": 0,
-                        "miss_count": 0,
-                        "bloat_count": 0,
-                        "tiers": {"HEAVY": 0, "MID": 0, "LIGHT": 0, "UNKNOWN": 0},
-                    },
-                )
-                d_bucket["steps"] += 1
-                d_bucket["fresh_tokens"] += st.input_tokens
-                d_bucket["cache_read_tokens"] += st.cache_read_tokens
-                if st.is_cache_miss:
-                    d_bucket["miss_count"] += 1
-                if st.is_bloat:
-                    d_bucket["bloat_count"] += 1
-                d_bucket["tiers"][tier] = d_bucket["tiers"].get(tier, 0) + st.input_tokens
+            day_key = datetime.fromtimestamp(st.timestamp).strftime("%Y-%m-%d")
+            d_bucket = daily_map.setdefault(
+                day_key,
+                {
+                    "date": day_key,
+                    "steps": 0,
+                    "fresh_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "miss_count": 0,
+                    "bloat_count": 0,
+                    "tiers": {"HEAVY": 0, "MID": 0, "LIGHT": 0, "UNKNOWN": 0},
+                },
+            )
+            d_bucket["steps"] += 1
+            d_bucket["fresh_tokens"] += st.input_tokens
+            d_bucket["cache_read_tokens"] += st.cache_read_tokens
+            if st.is_cache_miss:
+                d_bucket["miss_count"] += 1
+            if st.is_bloat:
+                d_bucket["bloat_count"] += 1
+            d_bucket["tiers"][tier] = d_bucket["tiers"].get(tier, 0) + st.input_tokens
 
-            # Tool & File attribution (split step's fresh/delta cost evenly across calls in the step)
-            calls = st.tool_calls or []
+            # Causal attribution: tools/files requested in step N-1 appear in step N's fresh input/delta_context.
+            if idx == 0:
+                continue
+            prev_st = ledger.steps[idx - 1]
+            calls = prev_st.tool_calls or []
             pos_delta = max(0, st.delta_context)
             if calls:
                 share_fresh = st.input_tokens / len(calls)
@@ -174,12 +218,12 @@ def build_cost_analytics(
                     if st.is_bloat:
                         tb["bloat_hits"] += 1
 
-            step_acts = actions_by_step.get(st.step_index, [])
-            touched_paths = []
-            for act in step_acts:
-                fp = str(act.get("file_path") or "").strip()
-                if fp and fp not in touched_paths:
-                    touched_paths.append(fp)
+            touched_paths = list(prev_st.touched_files or [])
+            if not touched_paths:
+                for act in actions_by_step.get(prev_st.step_index, []):
+                    fp = str(act.get("file_path") or "").strip()
+                    if fp and fp not in touched_paths:
+                        touched_paths.append(fp)
             if touched_paths:
                 f_share_fresh = st.input_tokens / len(touched_paths)
                 f_share_delta = pos_delta / len(touched_paths)
@@ -241,9 +285,11 @@ def build_cost_analytics(
 
     return {
         "window_days": days,
-        "daily_burn": daily_burn[-days:],
+        "daily_burn": daily_burn[-days:] if days > 0 else daily_burn,
         "tier_burn": tier_burn,
         "top_files": top_files,
         "top_tools": top_tools,
         "median_warm_fresh_per_step": median_delta,
+        "attribution_method": "causal_prev_step_even_split_heuristic",
+        "provenance": "derived_from_transcript_telemetry",
     }

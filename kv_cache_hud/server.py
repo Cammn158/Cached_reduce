@@ -1,49 +1,29 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import sys
 import threading
 import time
-import webbrowser
 from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
-try:
-    from aiohttp import WSMsgType, web
-except ImportError:  # Allow zero-dependency MCP plugin mode without aiohttp
-    WSMsgType = None  # type: ignore[assignment]
-    web = None  # type: ignore[assignment]
-
 from .analytics import build_cost_analytics, compute_context_hygiene
 from .config import (
-    DEFAULT_PORT,
-    PORT_SCAN_RANGE,
     HudSettings,
     default_antigravity_dir,
     project_root_dir,
 )
-from .customization_scanner import (
-    install_or_toggle_hud_hooks,
-    render_model_strategy_rule,
-    scan_customizations,
-    write_workspace_model_strategy_rule,
-)
-from .handoff_builder import build_handoff_prompt
+from .customization_scanner import scan_customizations
 from .hook_ipc import HookEventTailer, resolve_data_dir, write_hud_snapshot
 from .net_probe_win import NetProbeWin
 from .net_probe_wsl import NetProbeWsl
 from .network_tuner import (
-    apply_keepalive_15s,
     read_windows_keepalive,
     read_wsl_keepalive,
-    restore_keepalive_default,
 )
 from .preflight_filter import PreflightFilter
 from .process_watcher import ProcessWatcher
-from .prompt_compiler import compile_prompt
 from .quota_guardian import QuotaGuardian, SavingsTracker
 from .step_fsm import (
     PHASE_IDLE,
@@ -55,7 +35,6 @@ from .step_fsm import (
 )
 from .tier_advisor import evaluate_tier_advice
 from .transcript_watcher import SessionLedger, TranscriptWatcher
-from .tray_icon import HudTrayIcon
 
 _SWARM_TOOL_NAMES = {
     "swarm",
@@ -92,7 +71,7 @@ class HudEngine:
         settings_path: Optional[Path] = None,
         enable_os_toast: bool = True,
         data_dir: Optional[Path] = None,
-        plugin_mode: bool = False,
+        plugin_mode: bool = True,
     ) -> None:
         self.agy_dir = antigravity_dir or default_antigravity_dir()
         self.plugin_mode = plugin_mode
@@ -128,18 +107,18 @@ class HudEngine:
             log_path=self.data_dir / "filter_events.jsonl",
         )
         self.hook_tailer = HookEventTailer(self.data_dir)
-        self.bound_port = DEFAULT_PORT
         self._initial_scan_done = False
 
-        self.ws_clients: Set[Any] = set()
         self.net_history: Deque[Dict[str, Any]] = deque(maxlen=80)
+        self._retrans_samples: Deque[tuple[float, int]] = deque()
+        self._settings_mtime: int = self._stat_mtime_ns(self.settings_path)
+        self._rules_mtime: int = self._stat_mtime_ns(self.preflight.config_path)
         self._last_transcript_poll = 0.0
         self._last_wsl_poll = 0.0
         self._last_keepalive_poll = 0.0
         self._last_custom_scan = 0.0
         self._last_analytics_ts = 0.0
         self._last_snapshot_write = 0.0
-        self._last_broadcast = 0.0
         self._cached_wsl: Dict[str, Any] = {"distros": [], "sockets": [], "distro_running": False}
         self._cached_customizations: Dict[str, Any] = {}
         self._cached_analytics: Dict[str, Any] = {}
@@ -492,6 +471,7 @@ class HudEngine:
 
     def select_preset_session_ids(self, preset: str, now: float) -> List[str]:
         picked: List[str] = []
+        ttl_s = max(1.0, float(self.settings.ttl_seconds))
         for sid, ledger in self.transcript.sessions.items():
             if ledger.is_running:
                 continue
@@ -502,6 +482,12 @@ class HudEngine:
                 picked.append(sid)
             elif preset == "tiny_lt3" and len(ledger.steps) < 3:
                 picked.append(sid)
+            elif preset == "expired_idle":
+                if not self.settings.auto_follow and sid == self.settings.pinned_session_id:
+                    continue
+                ttl_rem = max(0.0, ttl_s - max(0.0, now - ledger.last_touch_ts)) if ledger.last_touch_ts > 0 else 0.0
+                if ttl_rem <= 0.0:
+                    picked.append(sid)
             elif preset == "all_idle":
                 if not self.settings.auto_follow and sid == self.settings.pinned_session_id:
                     continue
@@ -512,10 +498,49 @@ class HudEngine:
         with self._tick_lock:
             return self._tick_once_unlocked(force_all=force_all)
 
+    @staticmethod
+    def _stat_mtime_ns(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns if path.is_file() else 0
+        except OSError:
+            return 0
+
+    def save_settings(self) -> None:
+        with self._tick_lock:
+            self.settings.save(self.settings_path)
+            self._settings_mtime = self._stat_mtime_ns(self.settings_path)
+
+    def _sync_external_configs_unlocked(self) -> None:
+        s_mtime = self._stat_mtime_ns(self.settings_path)
+        if s_mtime > 0 and s_mtime != self._settings_mtime:
+            self._settings_mtime = s_mtime
+            loaded = HudSettings.load(self.settings_path)
+            self.settings = loaded
+            self.transcript.ttl_seconds = loaded.ttl_seconds
+            self.transcript.bloat_threshold = loaded.bloat_threshold_tokens
+            self.transcript.miss_ratio_threshold = loaded.cache_miss_ratio_threshold
+            self.transcript.miss_min_prev_context = loaded.cache_miss_min_prev_context
+            self.transcript.hidden_sessions = {
+                str(x) for x in loaded.hidden_session_ids if str(x).strip()
+            }
+            self.fsm.ttl_seconds = loaded.ttl_seconds
+            self.fsm.slow_tpu_seconds = loaded.slow_tpu_seconds
+            self.net_wsl.distro = loaded.wsl_distro
+
+        r_mtime = self._stat_mtime_ns(self.preflight.config_path)
+        if r_mtime > 0 and r_mtime != self._rules_mtime:
+            self._rules_mtime = r_mtime
+            self.preflight.reload()
+
     def _tick_once_unlocked(self, force_all: bool = False) -> tuple[Dict[str, Any], bool]:
         now = time.time()
+        self._sync_external_configs_unlocked()
         proc_info = self.proc_watcher.inspect_targets()
         net_snap = self.net_win.poll(now, proc_info)
+        self._retrans_samples.append((now, max(0, int(net_snap.get("retrans_delta", 0)))))
+        while self._retrans_samples and (now - self._retrans_samples[0][0]) > 10.0:
+            self._retrans_samples.popleft()
+        net_snap["retrans_window_10s"] = sum(v for _, v in self._retrans_samples)
 
         updated_steps: Dict[str, list] = {}
         if force_all or (now - self._last_transcript_poll) >= 0.2:
@@ -527,7 +552,7 @@ class HudEngine:
                 if self.savings.record_live_updates(
                     self.transcript.sessions, updated_steps, self.guardian, self.settings
                 ):
-                    self.settings.save(self.settings_path)
+                    self.save_settings()
 
         if force_all or (now - self._last_wsl_poll) >= 2.0:
             self._last_wsl_poll = now
@@ -676,6 +701,7 @@ class HudEngine:
                 "toast_enabled": self.settings.toast_enabled,
                 "guard_mode": self.settings.guard_mode,
                 "auto_guard_tokens": self.settings.auto_guard_tokens,
+                "ttl_seconds": self.settings.ttl_seconds,
                 "bloat_threshold_tokens": self.settings.bloat_threshold_tokens,
                 "slow_tpu_seconds": self.settings.slow_tpu_seconds,
                 "view_scope": self.settings.view_scope,
@@ -693,11 +719,15 @@ class HudEngine:
             "latency_profile": latency_profile,
             "fsm": fsm_out,
             "guardian": guard_out,
-            "savings": self.savings.to_dict(self.settings),
+            "savings": self.savings.to_dict(
+                self.settings,
+                dup_read_saved_tokens=self.hook_tailer.dup_read_saved_tokens,
+                cmd_diet_saved_tokens=self.hook_tailer.cmd_diet_saved_tokens,
+            ),
             "network": {
                 **net_snap,
-                "wsl": self._cached_wsl,
                 "keepalive": self._cached_keepalive,
+                **({"wsl": self._cached_wsl} if self.settings.environment == "wsl2" else {}),
             },
             "process": proc_info,
             "net_history": list(self.net_history),
@@ -725,7 +755,7 @@ class HudEngine:
         if force_all or (now - self._last_snapshot_write) >= 1.0:
             self._last_snapshot_write = now
             snap_sessions: Dict[str, Any] = {}
-            for s in sessions_list[:30]:
+            for s in sessions_list:
                 sid_key = s["session_id"]
                 s_led = self.transcript.sessions.get(sid_key)
                 last_st = s_led.steps[-1] if (s_led and s_led.steps) else None
@@ -775,509 +805,18 @@ class HudEngine:
                     miss_reasons[r] = miss_reasons.get(r, 0) + 1
         return miss_reasons
 
-    async def loop(self) -> None:
+    async def loop(
+        self,
+        get_interval_s: Optional[Callable[[bool], float]] = None,
+    ) -> None:
         self._running = True
         await asyncio.to_thread(self.tick_once, True)
         while self._running:
             t0 = time.monotonic()
-            state, has_urgent = await asyncio.to_thread(self.tick_once, False)
-            now = time.time()
-            interval = 0.1 if has_urgent else 0.5
-            if self.ws_clients and (now - self._last_broadcast) >= interval:
-                self._last_broadcast = now
-                payload = json.dumps(state, ensure_ascii=False)
-                dead: List[web.WebSocketResponse] = []
-                for ws in list(self.ws_clients):
-                    try:
-                        await ws.send_str(payload)
-                    except (ConnectionError, RuntimeError):
-                        dead.append(ws)
-                for ws in dead:
-                    self.ws_clients.discard(ws)
-
+            _, has_urgent = await asyncio.to_thread(self.tick_once, False)
             elapsed = time.monotonic() - t0
-            await asyncio.sleep(max(0.02, 0.1 - elapsed))
+            target_sleep = float(get_interval_s(has_urgent)) if get_interval_s is not None else (0.25 if has_urgent else 1.5)
+            await asyncio.sleep(max(0.05, target_sleep - elapsed))
 
     def stop(self) -> None:
         self._running = False
-
-
-def build_app(
-    engine: HudEngine,
-    on_shutdown: Optional[Callable[[], None]] = None,
-) -> web.Application:
-    app = web.Application()
-    static_dir = project_root_dir() / "static"
-
-    async def handle_index(_request: web.Request) -> web.FileResponse:
-        return web.FileResponse(static_dir / "index.html")
-
-    async def handle_favicon(_request: web.Request) -> web.Response:
-        ico_path = static_dir / "hud_icon.ico"
-        if ico_path.exists():
-            return web.FileResponse(ico_path)
-        return web.Response(status=204)
-
-    async def handle_state(_request: web.Request) -> web.Response:
-        if not engine._latest_state:
-            engine.tick_once(force_all=True)
-        return web.json_response(engine._latest_state)
-
-    async def handle_sessions(_request: web.Request) -> web.Response:
-        if not engine._latest_state:
-            engine.tick_once(force_all=True)
-        sessions = engine._latest_state.get("sessions", [])
-        miss_reasons: Dict[str, int] = {}
-        for ledger in engine.transcript.sessions.values():
-            for st in ledger.steps:
-                if st.is_cache_miss:
-                    r = st.miss_reason or "UNKNOWN"
-                    miss_reasons[r] = miss_reasons.get(r, 0) + 1
-        return web.json_response({"sessions": sessions, "miss_reasons_summary": miss_reasons})
-
-    async def handle_select_session(request: web.Request) -> web.Response:
-        data = await request.json()
-        if "auto_follow" in data:
-            engine.settings.auto_follow = bool(data["auto_follow"])
-        if "session_id" in data and data["session_id"]:
-            engine.settings.pinned_session_id = str(data["session_id"])
-            if "auto_follow" not in data:
-                engine.settings.auto_follow = False
-        if "environment" in data and data["environment"] in ("windows", "wsl2"):
-            engine.settings.environment = str(data["environment"])
-        if "wsl_distro" in data and data["wsl_distro"]:
-            engine.settings.wsl_distro = str(data["wsl_distro"])
-        if "view_scope" in data and data["view_scope"] in ("parallel", "workspace", "session"):
-            engine.settings.view_scope = str(data["view_scope"])
-        if "parallel_window" in data and data["parallel_window"] in ("active", "today", "all"):
-            engine.settings.parallel_window = str(data["parallel_window"])
-        if "selected_workspace" in data:
-            engine.settings.selected_workspace = str(data["selected_workspace"] or "")
-        if "include_subagents" in data:
-            engine.settings.include_subagents = bool(data["include_subagents"])
-        engine.settings.save(engine.settings_path)
-        state, _ = engine.tick_once(force_all=True)
-        return web.json_response(
-            {
-                "ok": True,
-                "active_session": state.get("active_session"),
-                "scope_summary": state.get("scope_summary"),
-                "settings": state.get("settings"),
-            }
-        )
-
-    async def handle_delete_sessions(request: web.Request) -> web.Response:
-        data = await request.json()
-        mode = str(data.get("mode") or "hide").strip()
-        if mode not in ("hide", "purge_disk"):
-            return web.json_response({"ok": False, "error": "Invalid mode"}, status=400)
-
-        preset = str(data.get("preset") or "").strip()
-        raw_ids = data.get("session_ids")
-        if preset:
-            target_ids = engine.select_preset_session_ids(preset, time.time())
-        elif isinstance(raw_ids, list):
-            target_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
-        else:
-            target_ids = []
-
-        if mode == "purge_disk":
-            res = engine.transcript.purge_sessions_disk(target_ids)
-        else:
-            res = engine.transcript.hide_sessions(target_ids)
-
-        deleted_set = set(res["deleted_ids"])
-        if deleted_set:
-            if engine.settings.pinned_session_id in deleted_set:
-                engine.settings.pinned_session_id = ""
-                engine.settings.auto_follow = True
-            for sid in deleted_set:
-                engine.settings.session_aliases.pop(sid, None)
-                engine.settings.session_tags.pop(sid, None)
-        engine.settings.hidden_session_ids = sorted(engine.transcript.hidden_sessions)
-        engine.settings.save(engine.settings_path)
-        engine.tick_once(force_all=True)
-        return web.json_response(
-            {
-                "ok": True,
-                "mode": mode,
-                "deleted_ids": res["deleted_ids"],
-                "skipped_running": res["skipped_running"],
-                "errors": res["errors"],
-                "hidden_count": len(engine.transcript.hidden_sessions),
-            }
-        )
-
-    async def handle_restore_hidden_sessions(request: web.Request) -> web.Response:
-        try:
-            data = await request.json()
-        except Exception:
-            data = {}
-        raw_ids = data.get("session_ids") if isinstance(data, dict) else None
-        ids = [str(x).strip() for x in raw_ids if str(x).strip()] if isinstance(raw_ids, list) else None
-        restored = engine.transcript.restore_hidden_sessions(ids)
-        engine.settings.hidden_session_ids = sorted(engine.transcript.hidden_sessions)
-        engine.settings.save(engine.settings_path)
-        engine.tick_once(force_all=True)
-        return web.json_response(
-            {
-                "ok": True,
-                "restored_ids": restored,
-                "hidden_count": len(engine.transcript.hidden_sessions),
-            }
-        )
-
-    async def handle_session_tag(request: web.Request) -> web.Response:
-        data = await request.json()
-        sid = str(data.get("session_id", "")).strip()
-        tag = str(data.get("tag", "")).strip()
-        if not sid:
-            return web.json_response({"ok": False, "error": "Thiếu session_id"}, status=400)
-        if tag:
-            engine.settings.session_tags[sid] = tag[:32]
-        else:
-            engine.settings.session_tags.pop(sid, None)
-        engine.settings.save(engine.settings_path)
-        engine.tick_once(force_all=False)
-        return web.json_response({"ok": True, "session_id": sid, "tag": tag[:32]})
-
-    async def handle_rename_session(request: web.Request) -> web.Response:
-        data = await request.json()
-        sid = str(data.get("session_id", "")).strip()
-        alias = str(data.get("alias", "")).strip()
-        if not sid:
-            return web.json_response({"ok": False, "error": "Thiếu session_id"}, status=400)
-        if alias:
-            engine.settings.session_aliases[sid] = alias
-        else:
-            engine.settings.session_aliases.pop(sid, None)
-        engine.settings.save(engine.settings_path)
-        engine.tick_once(force_all=False)
-        return web.json_response({"ok": True, "session_id": sid, "alias": alias})
-
-    async def handle_export_json(request: web.Request) -> web.Response:
-        sid = request.query.get("session_id", "")
-        ledger = engine.transcript.sessions.get(sid) if sid else engine._active_ledger()
-        if ledger is None:
-            return web.json_response({"error": "Không tìm thấy phiên"}, status=404)
-        alias = engine.settings.session_aliases.get(ledger.session_id, "")
-        payload = {
-            "exported_at": time.time(),
-            "session": ledger.summary_dict(alias),
-            "latency_profile": build_latency_profile(ledger.steps),
-            "steps": [s.to_dict() for s in ledger.steps],
-        }
-        return web.Response(
-            text=json.dumps(payload, ensure_ascii=False, indent=2),
-            content_type="application/json",
-            headers={
-                "Content-Disposition": f'attachment; filename="kv_cache_hud_{ledger.session_id[:12]}.json"'
-            },
-        )
-
-    async def handle_handoff(request: web.Request) -> web.Response:
-        sid = request.query.get("session_id", "")
-        claim = request.query.get("claim", "") == "1"
-        ledger = engine.transcript.sessions.get(sid) if sid else engine._active_ledger()
-        alias = engine.settings.session_aliases.get(ledger.session_id, "") if ledger else ""
-        state = engine._latest_state or {}
-        active_sess = state.get("active_session") or {}
-        hyg = state.get("context_hygiene") if (ledger and active_sess.get("session_id") == ledger.session_id) else None
-        md = build_handoff_prompt(ledger, alias=alias, hygiene=hyg)
-        claimed = 0
-        if claim and ledger is not None:
-            claimed = engine.savings.record_handoff_cutloss(
-                ledger, md, time.time(), engine.settings.ttl_seconds, engine.settings
-            )
-            if claimed > 0:
-                engine.settings.save(engine.settings_path)
-                engine.tick_once(force_all=False)
-        return web.json_response(
-            {
-                "ok": ledger is not None,
-                "session_id": ledger.session_id if ledger else "",
-                "markdown": md,
-                "claimed_saved_tokens": claimed,
-            }
-        )
-
-    async def handle_reset_savings(_request: web.Request) -> web.Response:
-        engine.savings.reset(time.time(), engine.settings)
-        engine.settings.save(engine.settings_path)
-        state, _ = engine.tick_once(force_all=False)
-        return web.json_response({"ok": True, "savings": state["savings"]})
-
-    async def handle_settings(request: web.Request) -> web.Response:
-        data = await request.json()
-        if "sound_enabled" in data:
-            engine.settings.sound_enabled = bool(data["sound_enabled"])
-        if "toast_enabled" in data:
-            engine.settings.toast_enabled = bool(data["toast_enabled"])
-        if "guard_mode" in data and data["guard_mode"] in ("auto", "on", "off"):
-            engine.settings.guard_mode = str(data["guard_mode"])
-        if "auto_guard_tokens" in data:
-            val = int(data["auto_guard_tokens"])
-            engine.settings.auto_guard_tokens = max(1000, min(val, 2_000_000))
-        engine.settings.save(engine.settings_path)
-        state, _ = engine.tick_once(force_all=False)
-        return web.json_response({"ok": True, "settings": state["settings"], "guardian": state["guardian"]})
-
-    async def handle_test_alert(_request: web.Request) -> web.Response:
-        res = engine.guardian.trigger_test_alert(time.time(), engine.settings)
-        return web.json_response({"ok": True, **res})
-
-    async def handle_network_status(_request: web.Request) -> web.Response:
-        ka = engine.refresh_keepalive_cache()
-        return web.json_response({"ok": True, "keepalive": ka, "network": engine._latest_state.get("network", {})})
-
-    async def handle_keepalive_enable(_request: web.Request) -> web.Response:
-        res = apply_keepalive_15s()
-        engine.refresh_keepalive_cache()
-        return web.json_response(res)
-
-    async def handle_keepalive_restore(_request: web.Request) -> web.Response:
-        res = restore_keepalive_default()
-        engine.refresh_keepalive_cache()
-        return web.json_response(res)
-
-    async def handle_shutdown(_request: web.Request) -> web.Response:
-        if on_shutdown is not None:
-            loop = asyncio.get_running_loop()
-            loop.call_later(0.15, on_shutdown)
-        return web.json_response({"ok": True, "shutting_down": on_shutdown is not None})
-
-    async def handle_preflight_check(request: web.Request) -> web.Response:
-        data = await request.json()
-        text = str(data.get("text") or "")
-        model_name = str(data.get("model_name") or "")
-        source = str(data.get("source") or "web_sandbox")
-        record_event = bool(data.get("record_event", True))
-        include_tier_hint = bool(data.get("include_tier_hint", False))
-        res = engine.preflight.evaluate(
-            text,
-            model_name=model_name,
-            source=source,
-            record_event=record_event,
-        )
-        if include_tier_hint and res.get("decision") != "BLOCK":
-            res["tier_hint"] = str((engine._latest_state.get("tier_advisor") or {}).get("inline_hint") or "")
-        return web.json_response({"ok": True, **res})
-
-    async def handle_get_filter_rules(_request: web.Request) -> web.Response:
-        return web.json_response(
-            {
-                "ok": True,
-                "config": asdict(engine.preflight.config),
-                "recent_events": engine.preflight.recent_events(limit=30),
-            }
-        )
-
-    async def handle_save_filter_rules(request: web.Request) -> web.Response:
-        data = await request.json()
-        cfg = engine.preflight.save_config(data if isinstance(data, dict) else {})
-        engine.tick_once(force_all=False)
-        return web.json_response({"ok": True, "config": asdict(cfg)})
-
-    async def handle_clear_filter_events(_request: web.Request) -> web.Response:
-        engine.preflight.clear_events()
-        engine.tick_once(force_all=False)
-        return web.json_response({"ok": True})
-
-    async def handle_compile_prompt(request: web.Request) -> web.Response:
-        data = await request.json()
-        if not isinstance(data, dict):
-            data = {}
-        sid = str(data.get("session_id") or "").strip()
-        ledger = engine.transcript.sessions.get(sid) if sid else engine._active_ledger()
-        state = engine._latest_state or {}
-        fsm_ttl = float((state.get("fsm") or {}).get("ttl_remaining_s", 0.0))
-        if ledger is not None:
-            s_row = next((s for s in (state.get("sessions") or []) if s.get("session_id") == ledger.session_id), None)
-            if s_row is not None:
-                fsm_ttl = float(s_row.get("ttl_remaining_s", fsm_ttl))
-        raw_targets = data.get("target_files")
-        tfiles = [str(x) for x in raw_targets] if isinstance(raw_targets, list) else None
-        res = compile_prompt(
-            draft=str(data.get("draft") or ""),
-            preflight=engine.preflight,
-            ledger=ledger,
-            workspace_path=str(data.get("workspace_path") or ""),
-            model_name=str(data.get("model_name") or ""),
-            ttl_remaining_s=fsm_ttl,
-            attach_git_status=bool(data.get("attach_git_status", True)),
-            attach_symbols=bool(data.get("attach_symbols", True)),
-            diet_mode=str(data.get("diet_mode") or "diff_only"),
-            target_files=tfiles,
-        )
-        return web.json_response(res)
-
-    async def handle_customizations(_request: web.Request) -> web.Response:
-        custom = engine.refresh_customizations()
-        return web.json_response({"ok": True, "customizations": custom})
-
-    async def handle_install_hooks(request: web.Request) -> web.Response:
-        data = await request.json()
-        enabled = bool(data.get("enabled", True))
-        include_tool_guard = bool(data.get("include_tool_guard", True))
-        remove = bool(data.get("remove", False))
-        res = install_or_toggle_hud_hooks(
-            enabled=enabled,
-            include_tool_guard=include_tool_guard,
-            remove=remove,
-            port=engine.bound_port,
-        )
-        custom = engine.refresh_customizations()
-        engine.tick_once(force_all=False)
-        return web.json_response({**res, "customizations": custom})
-
-    async def handle_generate_model_rule(request: web.Request) -> web.Response:
-        data = await request.json()
-        raw_ws = str(data.get("workspace_path") or "").strip()
-        ws_path = Path(raw_ws) if raw_ws else engine._resolve_active_workspace_path(engine._active_ledger())
-        if ws_path is None or not ws_path.is_dir():
-            return web.json_response({"ok": False, "error": "Không xác định được thư mục workspace hợp lệ."}, status=400)
-        pname = str(data.get("project_name") or ws_path.name)
-        if bool(data.get("preview_only", False)):
-            return web.json_response(
-                {
-                    "ok": True,
-                    "path": str(ws_path / ".agents" / "rules" / "model-strategy.md"),
-                    "content": render_model_strategy_rule(ws_path, project_name=pname),
-                }
-            )
-        res = write_workspace_model_strategy_rule(ws_path, project_name=pname)
-        custom = engine.refresh_customizations()
-        engine.tick_once(force_all=False)
-        return web.json_response({**res, "customizations": custom})
-
-    async def handle_ws(request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(heartbeat=20.0)
-        await ws.prepare(request)
-        engine.ws_clients.add(ws)
-        try:
-            if not engine._latest_state:
-                engine.tick_once(force_all=True)
-            await ws.send_str(json.dumps(engine._latest_state, ensure_ascii=False))
-            async for msg in ws:
-                if msg.type == WSMsgType.ERROR:
-                    break
-        finally:
-            engine.ws_clients.discard(ws)
-        return ws
-
-    bg_task_key = web.AppKey("bg_task", asyncio.Task)
-
-    async def on_startup(_app: web.Application) -> None:
-        _app[bg_task_key] = asyncio.create_task(engine.loop())
-
-    async def on_cleanup(_app: web.Application) -> None:
-        engine.stop()
-        task = _app.get(bg_task_key)
-        if task:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        for ws in list(engine.ws_clients):
-            await ws.close()
-
-    app.on_startup.append(on_startup)
-    app.on_cleanup.append(on_cleanup)
-
-    app.router.add_get("/", handle_index)
-    app.router.add_get("/favicon.ico", handle_favicon)
-    app.router.add_get("/ws", handle_ws)
-    app.router.add_get("/api/state", handle_state)
-    app.router.add_get("/api/sessions", handle_sessions)
-    app.router.add_post("/api/select_session", handle_select_session)
-    app.router.add_post("/api/rename_session", handle_rename_session)
-    app.router.add_post("/api/delete_sessions", handle_delete_sessions)
-    app.router.add_post("/api/restore_hidden_sessions", handle_restore_hidden_sessions)
-    app.router.add_post("/api/session_tag", handle_session_tag)
-    app.router.add_get("/api/export_json", handle_export_json)
-    app.router.add_get("/api/handoff", handle_handoff)
-    app.router.add_post("/api/reset_savings", handle_reset_savings)
-    app.router.add_post("/api/settings", handle_settings)
-    app.router.add_post("/api/test_alert", handle_test_alert)
-    app.router.add_get("/api/network_status", handle_network_status)
-    app.router.add_post("/api/keepalive/enable", handle_keepalive_enable)
-    app.router.add_post("/api/keepalive/restore", handle_keepalive_restore)
-    app.router.add_post("/api/preflight_check", handle_preflight_check)
-    app.router.add_post("/api/compile_prompt", handle_compile_prompt)
-    app.router.add_get("/api/filter_rules", handle_get_filter_rules)
-    app.router.add_post("/api/filter_rules", handle_save_filter_rules)
-    app.router.add_post("/api/filter_events/clear", handle_clear_filter_events)
-    app.router.add_get("/api/customizations", handle_customizations)
-    app.router.add_post("/api/install_hooks", handle_install_hooks)
-    app.router.add_post("/api/generate_model_rule", handle_generate_model_rule)
-    app.router.add_post("/api/shutdown", handle_shutdown)
-    app.router.add_static("/static", static_dir, show_index=False)
-
-    return app
-
-
-async def start_hud_server(
-    engine: HudEngine,
-    host: str = "127.0.0.1",
-    preferred_port: int = 3380,
-    on_shutdown: Optional[Callable[[], None]] = None,
-) -> tuple[web.AppRunner, int]:
-    app = build_app(engine, on_shutdown=on_shutdown)
-    runner = web.AppRunner(app, access_log=None)
-    await runner.setup()
-
-    ports = [preferred_port] + [p for p in PORT_SCAN_RANGE if p != preferred_port]
-    last_err: Optional[OSError] = None
-    for port in ports:
-        try:
-            site = web.TCPSite(runner, host, port)
-            await site.start()
-            engine.bound_port = port
-            return runner, port
-        except OSError as exc:
-            last_err = exc
-    await runner.cleanup()
-    raise OSError(f"Không thể bind cổng trong dải {ports}: {last_err}")
-
-
-async def run_forever(
-    host: str = "127.0.0.1",
-    port: int = 3380,
-    open_browser: bool = True,
-    enable_tray: bool = True,
-) -> None:
-    loop = asyncio.get_running_loop()
-    shutdown_event = asyncio.Event()
-
-    def request_shutdown() -> None:
-        if not loop.is_closed():
-            loop.call_soon_threadsafe(shutdown_event.set)
-
-    engine = HudEngine()
-    runner, bound_port = await start_hud_server(
-        engine,
-        host=host,
-        preferred_port=port,
-        on_shutdown=request_shutdown,
-    )
-    url = f"http://{host}:{bound_port}"
-    mode_label = "ADMIN" if engine.net_win.is_admin else "USER"
-    if sys.stdout is not None:
-        print(f"[KV Cache HUD] Running at {url} (mode={mode_label})")
-
-    tray: Optional[HudTrayIcon] = None
-    if enable_tray and sys.platform == "win32":
-        tray = HudTrayIcon(url=url, mode_label=mode_label, on_quit=request_shutdown)
-        tray.start()
-
-    if open_browser:
-        webbrowser.open(url)
-    try:
-        await shutdown_event.wait()
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        pass
-    finally:
-        if tray is not None:
-            tray.stop()
-        await runner.cleanup()

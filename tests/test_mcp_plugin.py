@@ -109,7 +109,6 @@ class TestMcpPluginAndBloatShield(unittest.TestCase):
             write_hud_snapshot(data_dir, {"ts": time.time(), "tier_inline_hint": "💡 Gợi ý hạ tầng Hydrogen"})
             pre_out = process_antigravity_pre_invocation(
                 {"lastUserInput": "Chạy test giúp mình", "modelName": "Gemini 4 Neon", "conversationId": "c1"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(pre_out["injectSteps"][0]["systemMessage"]["systemMessage"], "")

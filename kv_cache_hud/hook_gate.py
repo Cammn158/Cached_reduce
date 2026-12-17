@@ -3,13 +3,16 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
-from .config import DEFAULT_PORT
+from .config import default_antigravity_dir
+
 from .hook_ipc import (
     append_hook_event,
     check_and_increment_task_budget,
@@ -19,6 +22,7 @@ from .hook_ipc import (
     compute_prompt_hash,
     consume_unverified_edits,
     get_pre_invocation_eval_state,
+    invalidate_all_cached_reads,
     invalidate_cached_read,
     mark_cold_cache_warned,
     mark_post_invocation_seen,
@@ -38,12 +42,14 @@ from .hook_ipc import (
     reset_task_budget_if_new_turn,
     resolve_data_dir,
     resolve_read_target,
+    try_trip_cold_cache_circuit_breaker,
 )
 
 if TYPE_CHECKING:
     from .preflight_filter import PreflightFilter
 
 _COLD_BYPASS_RE = re.compile(r"^\s*(?:!go\b|/compact\b|/handoff\b)", re.IGNORECASE)
+_REREAD_RE = re.compile(r"(?:^|\s)!reread(?=$|\s)", re.IGNORECASE)
 _GOAL_MODE_RE = re.compile(
     r"(?:^\s*(?:(?:!go|/[a-zA-Z0-9_-]+)\s+)*/goal(?=$|[\s.,;:!?])|"
     r"(?:^|\r?\n)\s*(?:(?:!go|/[a-zA-Z0-9_-]+)\s+)*/goal(?:\s+/[a-zA-Z0-9_-]+)*\s*(?:$|\r?\n))",
@@ -72,7 +78,8 @@ _VERIFY_SEG_RE = re.compile(
     r"idf\.py\s+build\b|go\s+(?:test|build|vet)\b|cmake\s+--build\b)",
     re.IGNORECASE,
 )
-_CMD_FILTER_B64_RE = re.compile(r"kv_cache_hud\.cmd_filter\b.*?--cmd-b64\s+([A-Za-z0-9+/=]+)", re.IGNORECASE)
+_CMD_FILTER_B64_RE = re.compile(r"kv_cache_hud\.cmd_filter\b.*?--cmd-b64\s+['\"]?([A-Za-z0-9+/=]+)['\"]?", re.IGNORECASE)
+_ZERO_EXIT_RE = re.compile(r"Command exited with code\s+0\b", re.IGNORECASE)
 _NONZERO_EXIT_RE = re.compile(r"Command exited with code\s+(-?[1-9]\d*)", re.IGNORECASE)
 _FAILURE_OUTPUT_RE = re.compile(
     r"(?:Traceback \(most recent call last\):|FAILED\s*\((?:failures|errors)=|\bERROR:\s+test_|"
@@ -105,12 +112,14 @@ def _extract_tool_failure(tool_name: str, payload: Dict[str, Any]) -> Tuple[bool
     if bool(payload.get("isError", False)):
         return True, "Tool returned isError=true"
 
+    confirmed_zero_exit = False
     for key in ("exitCode", "exit_code", "returnCode", "return_code"):
         val = payload.get(key)
         if val is not None and not isinstance(val, bool):
             code = _safe_int(val, 0)
             if code != 0:
                 return True, f"Exit code {code}"
+            confirmed_zero_exit = True
 
     resp = payload.get("toolResponse")
     if resp is None:
@@ -131,6 +140,7 @@ def _extract_tool_failure(tool_name: str, payload: Dict[str, Any]) -> Tuple[bool
                 code = _safe_int(val, 0)
                 if code != 0:
                     return True, f"Exit code {code}"
+                confirmed_zero_exit = True
         for key in ("output", "stdout", "stderr", "text", "content"):
             val = resp.get(key)
             if isinstance(val, str) and val:
@@ -147,6 +157,8 @@ def _extract_tool_failure(tool_name: str, payload: Dict[str, Any]) -> Tuple[bool
         m_code = _NONZERO_EXIT_RE.search(joined)
         if m_code:
             return True, f"Command exited with code {m_code.group(1)}"
+        if confirmed_zero_exit or _ZERO_EXIT_RE.search(joined):
+            return False, ""
         m_fail = _FAILURE_OUTPUT_RE.search(joined)
         if m_fail:
             return True, m_fail.group(0)[:120]
@@ -399,27 +411,6 @@ def _extract_workspace_path(payload: Dict[str, Any]) -> str:
     return ""
 
 
-def _query_local_hud(endpoint: str, payload: Dict[str, Any], port: int = DEFAULT_PORT, timeout: float = 0.25) -> Optional[Dict[str, Any]]:
-    if port <= 0:
-        return None
-    import urllib.request
-
-    url = f"http://127.0.0.1:{port}{endpoint}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                return json.loads(resp.read().decode("utf-8"))
-    except (OSError, ValueError):
-        return None
-    return None
-
-
 def _format_findings_markdown(res: Dict[str, Any], blocked: bool) -> str:
     findings = res.get("findings") or []
     header = (
@@ -485,7 +476,9 @@ def _check_pre_swarm_hygiene_gate(
     user_step_idx = _safe_int(tail_info.get("last_user_step_index"), 0)
     p_hash = compute_prompt_hash(prompt_text)
 
-    if not check_cold_cache_circuit_breaker(resolved_dir, conv_id, last_touch, user_step_idx, p_hash):
+    if not check_cold_cache_circuit_breaker(
+        resolved_dir, conv_id, last_touch, user_step_idx, p_hash, shard_kind="pre_swarm"
+    ):
         return None
 
     record_cold_cache_block(
@@ -495,6 +488,7 @@ def _check_pre_swarm_hygiene_gate(
         user_step_idx=user_step_idx,
         prompt_hash=p_hash,
         kind="pre_swarm_hygiene",
+        shard_kind="pre_swarm",
     )
     pf._append_event(
         {
@@ -600,7 +594,14 @@ def _check_cold_cache_guard(
             return {"terminationBehavior": "", "warn_markdown": warn_md}
         return None
 
-    if not check_cold_cache_circuit_breaker(resolved_dir, conv_id, last_touch, user_step_idx, p_hash):
+    if not try_trip_cold_cache_circuit_breaker(
+        resolved_dir,
+        conv_id=conv_id,
+        touch_ts=last_touch,
+        user_step_idx=user_step_idx,
+        prompt_hash=p_hash,
+        kind="cold_cache",
+    ):
         if mark_cold_cache_warned(resolved_dir, conv_id, last_touch, user_step_idx):
             pf._append_event(
                 {
@@ -619,15 +620,6 @@ def _check_cold_cache_guard(
             )
             return {"terminationBehavior": "", "warn_markdown": warn_md}
         return None
-
-    record_cold_cache_block(
-        resolved_dir,
-        conv_id=conv_id,
-        touch_ts=last_touch,
-        user_step_idx=user_step_idx,
-        prompt_hash=p_hash,
-        kind="cold_cache",
-    )
     pf._append_event(
         {
             "ts": time.time(),
@@ -663,7 +655,6 @@ def _check_cold_cache_guard(
 
 def process_antigravity_pre_invocation(
     payload: Dict[str, Any],
-    port: int = DEFAULT_PORT,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     prompt_text = str(payload.get("lastUserInput") or "")
@@ -694,45 +685,37 @@ def process_antigravity_pre_invocation(
     tail_info = _inspect_transcript_tail(str(payload.get("transcriptPath") or ""))
     sessions_map = snap.get("sessions") if isinstance(snap, dict) else None
     sinfo = sessions_map.get(conv_id) if (conv_id and isinstance(sessions_map, dict)) else None
+    if conv_id:
+        if _REREAD_RE.search(prompt_text):
+            invalidate_all_cached_reads(resolved_dir, conv_id)
+        elif isinstance(sinfo, dict) and _safe_int(sinfo.get("last_step_delta"), 0) < -25_000:
+            invalidate_all_cached_reads(
+                resolved_dir,
+                conv_id,
+                compaction_step_idx=_safe_int(sinfo.get("last_step_index"), 0),
+            )
     topo_info = sinfo if isinstance(sinfo, dict) else _read_worker_topology(resolved_dir, conv_id, live_snap=snap)
     exec_ctx = _detect_execution_context(payload, topo_info)
 
     user_step_idx = _safe_int(tail_info.get("last_user_step_index"), 0)
     p_hash = compute_prompt_hash(prompt_text)
-    prev_eval = get_pre_invocation_eval_state(resolved_dir, conv_id) if conv_id else {"eval_prompt_hash": ""}
-    is_new_prompt = bool(p_hash and p_hash != prev_eval["eval_prompt_hash"])
+    prev_eval = get_pre_invocation_eval_state(resolved_dir, conv_id) if conv_id else {"eval_prompt_hash": "", "eval_turn_closed": False}
+    is_new_prompt = bool(
+        prev_eval.get("eval_turn_closed", False)
+        or (p_hash and p_hash != prev_eval["eval_prompt_hash"])
+    )
     is_fresh_turn = _is_fresh_user_turn(payload, tail_info, is_new_prompt=is_new_prompt)
     first_eval = mark_pre_invocation_evaluated(resolved_dir, conv_id, p_hash, user_step_idx) if conv_id else True
     should_record_eval = is_fresh_turn and first_eval
 
-    res: Optional[Dict[str, Any]] = None
-    if snap is not None:
-        res = pf.evaluate(
-            prompt_text,
-            model_name=model_name,
-            source="antigravity_hook",
-            record_event=should_record_eval,
-        )
-        if res.get("decision") != "BLOCK" and should_record_eval:
-            res["tier_hint"] = str(snap.get("tier_inline_hint") or "")
-    else:
-        req_body = {
-            "text": prompt_text,
-            "model_name": model_name,
-            "conversation_id": conv_id,
-            "workspace_paths": workspace_paths,
-            "source": "antigravity_hook",
-            "record_event": should_record_eval,
-            "include_tier_hint": should_record_eval,
-        }
-        res = _query_local_hud("/api/preflight_check", req_body, port=port)
-        if res is None:
-            res = pf.evaluate(
-                prompt_text,
-                model_name=model_name,
-                source="antigravity_hook",
-                record_event=should_record_eval,
-            )
+    res = pf.evaluate(
+        prompt_text,
+        model_name=model_name,
+        source="antigravity_hook",
+        record_event=should_record_eval,
+    )
+    if snap is not None and res.get("decision") != "BLOCK" and should_record_eval:
+        res["tier_hint"] = str(snap.get("tier_inline_hint") or "")
 
     decision = str(res.get("decision") or "PASS")
     if decision == "BLOCK":
@@ -852,14 +835,15 @@ def process_antigravity_pre_tool(
     res = pf.evaluate_tool_call(tool_name, args, model_name=model_name)
     decision = str(res.get("decision") or "PASS")
     findings = res.get("findings") or []
-    if decision == "BLOCK":
-        reason = "; ".join(f"{f.get('rule_id')}: {f.get('label')}" for f in findings[:3])
-        return {"decision": "deny", "reason": f"[KenShield Defender] Đã chặn công cụ: {reason}"}
-    if decision == "WARN":
-        reason = "; ".join(f"{f.get('rule_id')}: {f.get('label')}" for f in findings[:3])
-        return {"decision": "ask", "reason": f"[KenShield Defender] Kiểm tra rủi ro secret/chính sách: {reason}"}
+    if pf.config.mode != "audit":
+        if decision == "BLOCK":
+            reason = "; ".join(f"{f.get('rule_id')}: {f.get('label')}" for f in findings[:3])
+            return {"decision": "deny", "reason": f"[KenShield Defender] Đã chặn công cụ: {reason}"}
+        if decision == "WARN":
+            reason = "; ".join(f"{f.get('rule_id')}: {f.get('label')}" for f in findings[:3])
+            return {"decision": "ask", "reason": f"[KenShield Defender] Kiểm tra rủi ro secret/chính sách: {reason}"}
 
-    snap = read_hud_snapshot(resolved_dir, max_age_s=30.0) if (conv_id and (pf.config.doom_loop_enabled or pf.config.task_spend_cap_enabled)) else None
+    snap = read_hud_snapshot(resolved_dir, max_age_s=30.0) if (conv_id and (pf.config.doom_loop_enabled or pf.config.task_spend_cap_enabled or pf.config.dup_read_guard_enabled)) else None
     sessions_map = snap.get("sessions") if isinstance(snap, dict) else None
     sinfo = sessions_map.get(conv_id) if (conv_id and isinstance(sessions_map, dict)) else None
     topo_info = sinfo if isinstance(sinfo, dict) else _read_worker_topology(resolved_dir, conv_id, live_snap=snap)
@@ -904,22 +888,81 @@ def process_antigravity_pre_tool(
                     "ts": time.time(),
                 },
             )
-            if is_worker:
+            if pf.config.mode != "audit":
+                if is_worker:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[KenShield Defender Doom-Loop Breaker (Worker)] `{tool_name}` đã lỗi liên tiếp {streak} lần trên cùng mục tiêu "
+                            f"({sig[:72]}). Dừng lặp lại thao tác này — hãy đổi chiến lược xử lý hoặc báo cáo blocker lên Coordinator."
+                        ),
+                    }
                 return {
-                    "decision": "deny",
+                    "decision": "force_ask",
                     "reason": (
-                        f"[KenShield Defender Doom-Loop Breaker (Worker)] `{tool_name}` đã lỗi liên tiếp {streak} lần trên cùng mục tiêu "
-                        f"({sig[:72]}). Dừng lặp lại thao tác này — hãy đổi chiến lược xử lý hoặc báo cáo blocker lên Coordinator."
+                        f"[KenShield Defender Doom-Loop Breaker] `{tool_name}` đã lỗi liên tiếp {streak} lần trên cùng mục tiêu "
+                        f"({sig[:72]}). Dừng đoán mò — hãy dùng `systematic-debugging-lite` / `graph_impact` để truy gốc lỗi "
+                        "hoặc xác nhận đổi hướng?"
                     ),
                 }
-            return {
-                "decision": "force_ask",
-                "reason": (
-                    f"[KenShield Defender Doom-Loop Breaker] `{tool_name}` đã lỗi liên tiếp {streak} lần trên cùng mục tiêu "
-                    f"({sig[:72]}). Dừng đoán mò — hãy dùng `systematic-debugging-lite` / `graph_impact` để truy gốc lỗi "
-                    "hoặc xác nhận đổi hướng?"
-                ),
-            }
+
+    # Check Duplicate-Read Guard BEFORE incrementing Task Spend Cap so denied duplicate reads do not burn budget.
+    low_tool = tool_name.lower()
+    if pf.config.dup_read_guard_enabled and conv_id and low_tool in _READ_TOOLS:
+        if isinstance(sinfo, dict) and _safe_int(sinfo.get("last_step_delta"), 0) < -25_000:
+            invalidate_all_cached_reads(
+                resolved_dir,
+                conv_id,
+                compaction_step_idx=_safe_int(sinfo.get("last_step_index"), 0),
+            )
+        resolved_read = resolve_read_target(args, cwd=cwd)
+        if resolved_read is not None:
+            target_path, start_line, end_line = resolved_read
+            dup = check_duplicate_read(
+                resolved_dir,
+                conv_id=conv_id,
+                target_path=target_path,
+                start_line=start_line,
+                end_line=end_line,
+                window_s=float(pf.config.dup_read_window_s),
+            )
+            if dup is not None:
+                est_tok = int(dup["est_tokens"])
+                prev_step = int(dup["prev_step"])
+                range_txt = f"dòng {start_line}-{end_line}" if end_line < 999_999_999 else "toàn tệp"
+                pf._append_event(
+                    {
+                        "ts": time.time(),
+                        "source": "dup_read_guard",
+                        "model_name": model_name,
+                        "decision": "BLOCK" if pf.config.mode != "audit" else "WARN",
+                        "rule_ids": ["DUP_READ_BLOCK"],
+                        "labels": [
+                            f"Chặn đọc lặp {target_path.name} ({range_txt}, ~{_fmt_tok(est_tok)} tok) — chưa đổi từ bước #{prev_step}"
+                        ],
+                        "snippet": str(target_path)[:120],
+                    }
+                )
+                append_hook_event(
+                    resolved_dir,
+                    {
+                        "kind": "dup_read_block",
+                        "conversation_id": conv_id,
+                        "tool_name": tool_name,
+                        "file": str(target_path),
+                        "est_tokens": est_tok,
+                        "prev_step": prev_step,
+                        "ts": time.time(),
+                    },
+                )
+                if pf.config.mode != "audit":
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[KenShield Duplicate-Read Guard] Tệp `{target_path.name}` ({range_txt}) chưa thay đổi trên đĩa "
+                            f"kể từ bước #{prev_step}. Dùng lại nội dung đã đọc trong ngữ cảnh thay vì đọc lặp."
+                        ),
+                    }
 
     if pf.config.task_spend_cap_enabled and conv_id:
         cur_total_fresh = _safe_int(sinfo.get("total_fresh_input"), 0) if isinstance(sinfo, dict) else 0
@@ -975,57 +1018,6 @@ def process_antigravity_pre_tool(
                     ),
                 }
 
-    low_tool = tool_name.lower()
-    if pf.config.dup_read_guard_enabled and conv_id and low_tool in _READ_TOOLS:
-        resolved_read = resolve_read_target(args, cwd=cwd)
-        if resolved_read is not None:
-            target_path, start_line, end_line = resolved_read
-            dup = check_duplicate_read(
-                resolved_dir,
-                conv_id=conv_id,
-                target_path=target_path,
-                start_line=start_line,
-                end_line=end_line,
-                window_s=float(pf.config.dup_read_window_s),
-            )
-            if dup is not None:
-                est_tok = int(dup["est_tokens"])
-                prev_step = int(dup["prev_step"])
-                range_txt = f"dòng {start_line}-{end_line}" if end_line < 999_999_999 else "toàn tệp"
-                pf._append_event(
-                    {
-                        "ts": time.time(),
-                        "source": "dup_read_guard",
-                        "model_name": model_name,
-                        "decision": "BLOCK" if pf.config.mode != "audit" else "WARN",
-                        "rule_ids": ["DUP_READ_BLOCK"],
-                        "labels": [
-                            f"Chặn đọc lặp {target_path.name} ({range_txt}, ~{_fmt_tok(est_tok)} tok) — chưa đổi từ bước #{prev_step}"
-                        ],
-                        "snippet": str(target_path)[:120],
-                    }
-                )
-                append_hook_event(
-                    resolved_dir,
-                    {
-                        "kind": "dup_read_block",
-                        "conversation_id": conv_id,
-                        "tool_name": tool_name,
-                        "file": str(target_path),
-                        "est_tokens": est_tok,
-                        "prev_step": prev_step,
-                        "ts": time.time(),
-                    },
-                )
-                if pf.config.mode != "audit":
-                    return {
-                        "decision": "deny",
-                        "reason": (
-                            f"[KenShield Duplicate-Read Guard] Tệp `{target_path.name}` ({range_txt}) chưa thay đổi trên đĩa "
-                            f"kể từ bước #{prev_step}. Dùng lại nội dung đã đọc trong ngữ cảnh thay vì đọc lặp."
-                        ),
-                    }
-
     if conv_id:
         append_hook_event(
             resolved_dir,
@@ -1044,7 +1036,7 @@ def process_antigravity_pre_tool(
     if bloat is not None:
         if conv_id and bloat.get("rule_id") == "BLOAT_READ_CAP":
             ov = bloat.get("overwrite") if isinstance(bloat.get("overwrite"), dict) else {}
-            cap_end = _safe_int(ov.get("EndLine"), pf.config.bloat_read_max_lines)
+            cap_end = _safe_int(ov.get("EndLine", ov.get("end_line")), pf.config.bloat_read_max_lines)
             record_pending_read_cap(
                 resolved_dir,
                 conv_id=conv_id,
@@ -1204,6 +1196,48 @@ def process_antigravity_post_invocation(
     }
 
 
+def _lookup_db_subagent(conv_id: str, db_path: Optional[Path] = None) -> bool:
+    if not conv_id:
+        return False
+    target_db = db_path or (default_antigravity_dir() / "conversation_summaries.db")
+    if not target_db.is_file():
+        return False
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = sqlite3.connect(f"file:{target_db.as_posix()}?mode=ro", uri=True, timeout=0.3)
+        row = con.execute(
+            "SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?",
+            (conv_id,),
+        ).fetchone()
+        if not row:
+            return False
+        parent_id = str(row[0] or "").strip()
+        depth = _safe_int(row[1], 0)
+        return bool(parent_id or depth > 0)
+    except sqlite3.Error:
+        return False
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def _is_plugin_dir(raw_path: str) -> bool:
+    if not raw_path:
+        return False
+    norm = raw_path.replace("\\", "/").rstrip("/").lower()
+    if norm.endswith("/.gemini/config/plugins/kv-cache-hud"):
+        return True
+    plugin_root = os.environ.get("PLUGIN_ROOT", "").strip()
+    if plugin_root:
+        pr_norm = plugin_root.replace("\\", "/").rstrip("/").lower()
+        if norm == pr_norm or norm.startswith(pr_norm + "/"):
+            return True
+    return False
+
+
 def process_antigravity_session_start(
     payload: Dict[str, Any],
     data_dir: Optional[Path] = None,
@@ -1218,7 +1252,11 @@ def process_antigravity_session_start(
     if _detect_execution_context(payload, topo_info)["is_worker"]:
         return {}
 
-    # Detect freshly spawned subagent transcripts before hud_snapshot refreshes.
+    # Check Antigravity's read-only SQLite metadata where parent_conversation_id / nesting_depth actually live.
+    if conv_id and _lookup_db_subagent(conv_id):
+        return {}
+
+    # Also check transcript head as secondary heuristic if present.
     raw_tp = str(payload.get("transcriptPath") or "").strip()
     if raw_tp:
         tp = Path(raw_tp)
@@ -1235,7 +1273,9 @@ def process_antigravity_session_start(
     if isinstance(ws_paths, list) and ws_paths:
         raw_ws = str(ws_paths[0] or "").strip()
     if not raw_ws:
-        raw_ws = str(payload.get("cwd") or "").strip()
+        cand_cwd = str(payload.get("cwd") or "").strip()
+        if cand_cwd and not _is_plugin_dir(cand_cwd):
+            raw_ws = cand_cwd
     if not raw_ws:
         return {}
 
@@ -1286,24 +1326,12 @@ def process_antigravity_stop(
         resolved_dir = resolve_data_dir(data_dir)
         if term_reason == "TERMINAL_CUSTOM_HOOK":
             record_terminal_hook_stop(resolved_dir, conv_id=conv_id)
-        if not cont_active:
-            mark_task_turn_closed(resolved_dir, conv_id=conv_id)
-            if term_reason != "TERMINAL_CUSTOM_HOOK":
-                mark_pre_invocation_turn_closed(resolved_dir, conv_id=conv_id)
-        append_hook_event(
-            resolved_dir,
-            {
-                "kind": "turn_stop",
-                "conversation_id": conv_id,
-                "termination_reason": term_reason,
-                "fully_idle": bool(payload.get("fullyIdle", True)),
-                "ts": time.time(),
-            },
-        )
 
         pf = _load_preflight(resolved_dir)
         topo_info = _read_worker_topology(resolved_dir, conv_id)
         is_worker = _detect_execution_context(payload, topo_info)["is_worker"]
+        force_continue_resp: Optional[Dict[str, Any]] = None
+
         if (
             pf.config.master_enabled
             and pf.config.stop_verify_gate_enabled
@@ -1314,6 +1342,9 @@ def process_antigravity_stop(
             unverified = consume_unverified_edits(resolved_dir, conv_id=conv_id, clear=True)
             if unverified:
                 files_str = ", ".join(unverified[:5])
+                should_force = pf.config.mode != "audit" and (
+                    pf.config.mode == "strict" or pf.config.stop_verify_strict_continue
+                )
                 pf._append_event(
                     {
                         "ts": time.time(),
@@ -1331,39 +1362,49 @@ def process_antigravity_stop(
                         "kind": "unverified_edit_stop",
                         "conversation_id": conv_id,
                         "files": unverified[:6],
-                        "forced_continue": bool(pf.config.mode == "strict" or pf.config.stop_verify_strict_continue),
+                        "forced_continue": bool(should_force),
                         "ts": time.time(),
                     },
                 )
-                if pf.config.mode == "strict" or pf.config.stop_verify_strict_continue:
-                    return {
+                if should_force:
+                    force_continue_resp = {
                         "decision": "continue",
                         "reason": (
                             f"[KenShield Verification Gate] Bạn vừa sửa mã nguồn ({files_str}) nhưng chưa chạy "
                             "lệnh kiểm chứng (test/build/lint) sau lần sửa cuối. Hãy chạy kiểm chứng tối thiểu rồi mới kết luận."
                         ),
                     }
+
+        append_hook_event(
+            resolved_dir,
+            {
+                "kind": "turn_stop",
+                "conversation_id": conv_id,
+                "termination_reason": term_reason,
+                "fully_idle": bool(payload.get("fullyIdle", True)),
+                "ts": time.time(),
+            },
+        )
+        if force_continue_resp is not None:
+            # Do NOT close/reset turn budget when forcing continuation inside the same turn.
+            return force_continue_resp
+
+        if not cont_active:
+            mark_task_turn_closed(resolved_dir, conv_id=conv_id)
+            if term_reason != "TERMINAL_CUSTOM_HOOK":
+                mark_pre_invocation_turn_closed(resolved_dir, conv_id=conv_id)
     return {}
 
 
 def process_claude_prompt_hook(
     payload: Dict[str, Any],
-    port: int = DEFAULT_PORT,
     data_dir: Optional[Path] = None,
 ) -> tuple[int, str]:
     prompt_text = str(payload.get("prompt") or payload.get("lastUserInput") or "")
     model_name = str(payload.get("model") or payload.get("modelName") or "claude")
     resolved_dir = resolve_data_dir(data_dir)
-    req_body = {
-        "text": prompt_text,
-        "model_name": model_name,
-        "source": "claude_hook",
-        "include_tier_hint": False,
-    }
-    res = _query_local_hud("/api/preflight_check", req_body, port=port)
-    if res is None:
-        pf = _load_preflight(resolved_dir)
-        res = pf.evaluate(prompt_text, model_name=model_name, source="claude_hook", record_event=True)
+    pf = _load_preflight(resolved_dir)
+    res = pf.evaluate(prompt_text, model_name=model_name, source="claude_hook", record_event=True)
 
     if str(res.get("decision")) == "BLOCK":
         return 2, _format_findings_markdown(res, blocked=True)
@@ -1378,11 +1419,11 @@ def main() -> None:
         choices=("SessionStart", "PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit"),
         default="PreInvocation",
     )
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--data-dir", type=str, default="")
     args = parser.parse_args()
 
-    data_dir = Path(args.data_dir) if args.data_dir else None
+    raw_data_dir = (args.data_dir or "").strip()
+    data_dir = Path(raw_data_dir) if raw_data_dir else None
     raw_in = sys.stdin.read().strip()
     try:
         payload = json.loads(raw_in) if raw_in else {}
@@ -1390,7 +1431,7 @@ def main() -> None:
         payload = {}
 
     if args.client == "claude" or args.event == "UserPromptSubmit":
-        code, err_msg = process_claude_prompt_hook(payload, port=args.port, data_dir=data_dir)
+        code, err_msg = process_claude_prompt_hook(payload, data_dir=data_dir)
         if err_msg:
             sys.stderr.write(err_msg + "\n")
         sys.exit(code)
@@ -1398,6 +1439,8 @@ def main() -> None:
     event_name = str(payload.get("hookEventName") or args.event)
     if event_name == "SessionStart":
         out = process_antigravity_session_start(payload, data_dir=data_dir)
+    elif event_name == "PreInvocation":
+        out = process_antigravity_pre_invocation(payload, data_dir=data_dir)
     elif event_name == "PreToolUse":
         out = process_antigravity_pre_tool(payload, data_dir=data_dir)
     elif event_name == "PostToolUse":
@@ -1407,7 +1450,7 @@ def main() -> None:
     elif event_name == "Stop":
         out = process_antigravity_stop(payload, data_dir=data_dir)
     else:
-        out = process_antigravity_pre_invocation(payload, port=args.port, data_dir=data_dir)
+        out = {}
 
     sys.stdout.write(json.dumps(out, ensure_ascii=False))
     sys.stdout.flush()

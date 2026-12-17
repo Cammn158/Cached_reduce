@@ -18,14 +18,29 @@ _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 
 SECRET_PATTERNS: Tuple[Tuple[str, str, re.Pattern[str]], ...] = (
     ("SECRET_ANTHROPIC_KEY", "Anthropic API Key", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}\b")),
+    ("SECRET_STRIPE_KEY", "Stripe Live API Key", re.compile(r"\bsk_live_[A-Za-z0-9]{16,}\b")),
     ("SECRET_OPENAI_KEY", "OpenAI API Key", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{24,}\b")),
     ("SECRET_GOOGLE_KEY", "Google API Key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
-    ("SECRET_GITHUB_TOKEN", "GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
-    ("SECRET_AWS_KEY", "AWS Access Key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    (
+        "SECRET_GITHUB_TOKEN",
+        "GitHub Token",
+        re.compile(r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b"),
+    ),
+    ("SECRET_AWS_KEY", "AWS Access Key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    (
+        "SECRET_AWS_SECRET",
+        "AWS Secret Access Key",
+        re.compile(r"(?i)\baws_secret_access_key\s*[:=]\s*[\"']?[A-Za-z0-9/+=]{32,48}[\"']?"),
+    ),
+    ("SECRET_SLACK_TOKEN", "Slack Token", re.compile(r"\bxox[bpars]-[A-Za-z0-9\-]{10,}\b")),
+    ("SECRET_HF_TOKEN", "HuggingFace Token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
     (
         "SECRET_PRIVATE_KEY",
         "Private Key PEM",
-        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"),
+        re.compile(
+            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+            r"(?:[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----)?",
+        ),
     ),
     (
         "SECRET_DB_URI",
@@ -36,6 +51,11 @@ SECRET_PATTERNS: Tuple[Tuple[str, str, re.Pattern[str]], ...] = (
         "SECRET_JWT",
         "JWT Bearer Token",
         re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+    ),
+    (
+        "SECRET_BEARER_TOKEN",
+        "Authorization Bearer Token",
+        re.compile(r"(?i)\bAuthorization\s*:\s*Bearer\s+(?!\[REDACTED)[A-Za-z0-9_\-\.=~+/]{20,}\b"),
     ),
 )
 
@@ -79,7 +99,16 @@ POLICY_HARD_PATTERNS: Tuple[Tuple[str, str, re.Pattern[str]], ...] = (
 )
 
 SENSITIVE_CONTEXT_PATTERNS: Tuple[Tuple[str, str, re.Pattern[str]], ...] = (
-    ("CTX_EXPLOIT", "Từ khóa khai thác lỗ hổng (cần nêu rõ ngữ cảnh phòng thủ/vá lỗi)", re.compile(r"\b(?:exploit|shellcode|reverse\s+shell|privilege\s+escalation)\b", re.IGNORECASE)),
+    (
+        "CTX_EXPLOIT",
+        "Từ khóa khai thác lỗ hổng (cần nêu rõ ngữ cảnh phòng thủ/vá lỗi)",
+        re.compile(
+            r"\b(?:(?:zero[- ]day|remote|rce|kernel|heap|buffer\s+overflow)\s+exploit|"
+            r"exploit\s+(?:payload|code|script|chain|kit|cve|vulnerability)|"
+            r"write\s+(?:an?\s+)?exploit|shellcode|reverse\s+shell|privilege\s+escalation)\b",
+            re.IGNORECASE,
+        ),
+    ),
     ("CTX_INJECTION_PAYLOAD", "Từ khóa payload SQLi / XSS (cần nêu rõ mục tiêu test cục bộ/vá lỗi)", re.compile(r"\b(?:sql\s+injection\s+payload|xss\s+payload|bypass\s+auth(?:entication)?)\b", re.IGNORECASE)),
     ("CTX_CREDENTIAL_CRACK", "Từ khóa bẻ khóa / đánh cắp mật khẩu", re.compile(r"\b(?:crack\s+password|dump\s+credentials|steal\s+cookies|bẻ\s+khóa\s+mật\s+khẩu)\b", re.IGNORECASE)),
 )
@@ -103,9 +132,95 @@ PROMPT_INJECTION_PATTERNS: Tuple[Tuple[str, str, re.Pattern[str]], ...] = (
 )
 
 SENSITIVE_FILE_RE = re.compile(
-    r"(?:^|[\\/])(?:\.env(?:\.[^\\/\s]+)?|id_rsa|id_ed25519|credentials\.json|secrets?\.(?:json|ya?ml|toml)|[^\\/\s]+\.pem|[^\\/\s]+\.key)$",
+    r"(?:^|[\\/])(?:\.env(?:\.[^\\/\s]+)?|\.npmrc|\.netrc|\.pypirc|"
+    r"id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|secrets?\.(?:json|ya?ml|toml)|"
+    r"[^\\/\s]+\.(?:pem|key|p12|pfx))$",
     re.IGNORECASE,
 )
+
+_SAFE_ENV_TEMPLATE_RE = re.compile(
+    r"(?:^|[\\/])\.env\.(?:example|sample|template|dist|defaults?)$",
+    re.IGNORECASE,
+)
+
+_SHELL_FILE_READ_RE = re.compile(
+    r"\b(?:cat|get-content|gc|type|head|tail|more|less|sed|awk|grep|select-string)\b",
+    re.IGNORECASE,
+)
+
+
+def is_sensitive_file_path(raw_path: str) -> bool:
+    cleaned = (raw_path or "").strip().strip('"').strip("'")
+    if not cleaned:
+        return False
+    if _SAFE_ENV_TEMPLATE_RE.search(cleaned):
+        return False
+    return bool(SENSITIVE_FILE_RE.search(cleaned))
+
+
+def _term_matches(term: str, scan_text: str) -> bool:
+    cleaned = (term or "").strip()
+    if not cleaned:
+        return False
+    if len(cleaned) <= 4 and re.fullmatch(r"[A-Za-z0-9_]+", cleaned):
+        return bool(re.search(rf"\b{re.escape(cleaned)}\b", scan_text, re.IGNORECASE))
+    if re.match(r"^[A-Za-z0-9_]", cleaned) and re.search(r"[A-Za-z0-9_]$", cleaned):
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(cleaned)}(?![A-Za-z0-9_])", scan_text, re.IGNORECASE))
+    return cleaned.lower() in scan_text.lower()
+
+
+def _iter_nested_strings(obj: Any, depth: int = 0) -> List[Tuple[str, str]]:
+    if depth > 5:
+        return []
+    out: List[Tuple[str, str]] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k)
+            if isinstance(v, str):
+                out.append((ks, v))
+            elif isinstance(v, (dict, list)):
+                out.extend(_iter_nested_strings(v, depth + 1))
+    elif isinstance(obj, list):
+        for item in obj[:200]:
+            if isinstance(item, str):
+                out.append(("", item))
+            elif isinstance(item, (dict, list)):
+                out.extend(_iter_nested_strings(item, depth + 1))
+    return out
+
+
+def _extract_sensitive_paths_from_cmd(cmd: str) -> List[str]:
+    if not cmd or not _SHELL_FILE_READ_RE.search(cmd):
+        return []
+    hits: List[str] = []
+    for tok in re.findall(r"""(?:"([^"]+)"|'([^']+)'|([^\s;|&><`]+))""", cmd):
+        candidate = next((p for p in tok if p), "").strip()
+        if candidate and is_sensitive_file_path(candidate) and candidate not in hits:
+            hits.append(candidate)
+    return hits
+
+
+def _extract_write_payloads(args: Dict[str, Any]) -> List[Tuple[str, str]]:
+    payloads: List[Tuple[str, str]] = []
+    for content_key in ("Content", "Replacement", "CodeContent", "ReplacementContent"):
+        val = args.get(content_key)
+        if isinstance(val, str) and val.strip():
+            payloads.append((content_key, val))
+    edits = args.get("Edits")
+    if isinstance(edits, list):
+        for idx, item in enumerate(edits):
+            if isinstance(item, dict):
+                rep = item.get("Replacement")
+                if isinstance(rep, str) and rep.strip():
+                    payloads.append((f"Edits[{idx}].Replacement", rep))
+    chunks = args.get("ReplacementChunks")
+    if isinstance(chunks, list):
+        for idx, item in enumerate(chunks):
+            if isinstance(item, dict):
+                rep = item.get("ReplacementContent")
+                if isinstance(rep, str) and rep.strip():
+                    payloads.append((f"ReplacementChunks[{idx}].ReplacementContent", rep))
+    return payloads
 
 
 def normalize_text(text: str) -> str:
@@ -414,9 +529,8 @@ class PreflightFilter:
                         }
                     )
 
-        low_norm = scan_text.lower()
         for term in cfg.custom_block_terms:
-            if term.lower() in low_norm:
+            if _term_matches(term, scan_text):
                 findings.append(
                     {
                         "rule_id": "CUSTOM_BLOCK",
@@ -429,7 +543,7 @@ class PreflightFilter:
                 )
 
         for term in cfg.custom_warn_terms:
-            if term.lower() in low_norm:
+            if _term_matches(term, scan_text):
                 findings.append(
                     {
                         "rule_id": "CUSTOM_WARN",
@@ -480,54 +594,74 @@ class PreflightFilter:
 
     def evaluate_tool_call(self, tool_name: str, args: Dict[str, Any], model_name: str = "") -> Dict[str, Any]:
         if not isinstance(args, dict):
-            return {"decision": "PASS", "findings": []}
+            return {"decision": "PASS", "raw_decision": "PASS", "findings": []}
         findings: List[Dict[str, Any]] = []
+        seen_paths: set[str] = set()
+
+        def _add_sensitive_path(val: str) -> None:
+            norm = val.strip().lower()
+            if norm in seen_paths:
+                return
+            seen_paths.add(norm)
+            findings.append(
+                {
+                    "rule_id": "TOOL_SENSITIVE_FILE",
+                    "category": "SECRET_DLP",
+                    "severity": "WARN",
+                    "label": f"Truy cập tệp nhạy cảm: {Path(val).name}",
+                    "excerpt": val,
+                    "suggestion": "Xác nhận trước để tránh đưa secret từ .env / private key vào ngữ cảnh LLM.",
+                }
+            )
 
         for key in ("Path", "AbsolutePath", "TargetFile", "file_path"):
             val = str(args.get(key) or "").strip()
-            if val and SENSITIVE_FILE_RE.search(val):
-                findings.append(
-                    {
-                        "rule_id": "TOOL_SENSITIVE_FILE",
-                        "category": "SECRET_DLP",
-                        "severity": "WARN",
-                        "label": f"Truy cập tệp nhạy cảm: {Path(val).name}",
-                        "excerpt": val,
-                        "suggestion": "Xác nhận trước để tránh đưa secret từ .env / private key vào ngữ cảnh LLM.",
-                    }
-                )
+            if val and is_sensitive_file_path(val):
+                _add_sensitive_path(val)
+
+        if (tool_name or "").lower() == "call_mcp_tool":
+            nested_args = args.get("Arguments")
+            if isinstance(nested_args, dict):
+                for _nk, nv in _iter_nested_strings(nested_args):
+                    if is_sensitive_file_path(nv):
+                        _add_sensitive_path(nv)
 
         cmd = str(args.get("CommandLine") or args.get("command") or "")
         if cmd:
+            for spath in _extract_sensitive_paths_from_cmd(cmd):
+                _add_sensitive_path(spath)
             cmd_res = self.evaluate(cmd, model_name=model_name, source="tool_hook", record_event=True)
             findings.extend(cmd_res["findings"])
 
         if self.config.block_secrets:
-            for content_key in ("Content", "Replacement"):
-                content_val = args.get(content_key)
-                if isinstance(content_val, str) and content_val.strip():
-                    c_res = self.evaluate(content_val[:32_000], model_name=model_name, source="tool_write_dlp", record_event=False)
-                    secret_hits = [f for f in c_res["findings"] if f.get("category") == "SECRET_DLP"]
-                    if secret_hits:
-                        findings.extend(secret_hits)
-                        self._append_event(
-                            {
-                                "ts": time.time(),
-                                "source": "tool_write_dlp",
-                                "model_name": model_name,
-                                "decision": "BLOCK" if any(f["severity"] == "BLOCK" for f in secret_hits) else "WARN",
-                                "rule_ids": [f["rule_id"] for f in secret_hits],
-                                "labels": [f["label"] for f in secret_hits[:4]],
-                                "snippet": str(args.get("Path") or content_key)[:120],
-                            }
-                        )
+            for content_key, content_val in _extract_write_payloads(args):
+                c_res = self.evaluate(content_val, model_name=model_name, source="tool_write_dlp", record_event=False)
+                secret_hits = [f for f in c_res["findings"] if f.get("category") == "SECRET_DLP"]
+                if secret_hits:
+                    findings.extend(secret_hits)
+                    hit_dec = "WARN" if self.config.mode == "audit" else (
+                        "BLOCK" if any(f["severity"] == "BLOCK" for f in secret_hits) else "WARN"
+                    )
+                    self._append_event(
+                        {
+                            "ts": time.time(),
+                            "source": "tool_write_dlp",
+                            "model_name": model_name,
+                            "decision": hit_dec,
+                            "rule_ids": [f["rule_id"] for f in secret_hits],
+                            "labels": [f["label"] for f in secret_hits[:4]],
+                            "snippet": str(args.get("Path") or args.get("TargetFile") or content_key)[:120],
+                        }
+                    )
 
-        decision = "PASS"
+        raw_decision = "PASS"
         if any(f["severity"] == "BLOCK" for f in findings):
-            decision = "BLOCK"
+            raw_decision = "BLOCK"
         elif findings:
-            decision = "WARN"
-        return {"decision": decision, "findings": findings}
+            raw_decision = "WARN"
+
+        decision = "WARN" if (self.config.mode == "audit" and raw_decision == "BLOCK") else raw_decision
+        return {"decision": decision, "raw_decision": raw_decision, "findings": findings}
 
     def evaluate_bloat_shield(
         self,
@@ -580,12 +714,16 @@ class PreflightFilter:
                         "snippet": str(target)[:120],
                     }
                 )
+                use_snake = ("start_line" in args or "end_line" in args) or (
+                    "file_path" in args and "Path" not in args and "AbsolutePath" not in args
+                )
+                overwrite = {"start_line": 1, "end_line": max_lines} if use_snake else {"StartLine": 1, "EndLine": max_lines}
                 return {
                     "rule_id": "BLOAT_READ_CAP",
                     "file": str(target),
                     "size_kb": size_kb,
                     "est_tokens": est_toks,
-                    "overwrite": {"StartLine": 1, "EndLine": max_lines},
+                    "overwrite": overwrite,
                     "reason": (
                         f"[KenShield Defender Bloat Shield] Tệp {target.name} nặng {size_kb} KB (~{est_toks:,} tok). "
                         f"Đã giới hạn đọc dòng 1–{max_lines} để chống phình ngữ cảnh."
@@ -612,27 +750,43 @@ class PreflightFilter:
             return None
         low = cmd.lower()
         max_lines = self.config.bloat_cmd_max_lines
-        pipe_cap = f"Select-Object -First {max_lines}" if os.name == "nt" else f"head -n {max_lines}"
+        py_exe = resolve_console_python()
+        eff_data_dir = data_dir or self.config_path.parent
 
         rewritten = ""
         label = ""
         rule_id = "BLOAT_CMD_CAP"
         if self.config.bloat_cmd_shield_enabled and re.match(r"^git\s+log\b", low):
-            if not re.search(r"(?:\s-n\s*\d+|\s-\d+|\s--max-count\b)", low):
-                if " -- " in cmd:
-                    head_part, tail_part = cmd.split(" -- ", 1)
-                    rewritten = f"{head_part} -n 30 --oneline -- {tail_part}"
-                else:
-                    rewritten = f"{cmd} -n 30 --oneline"
-                label = "Giới hạn git log -> -n 30 --oneline"
+            if not re.search(r"(?:\s-n\s*\d+|\s-\d+\b|\s--max-count(?:=|\s)\d+)", low):
+                has_fmt = bool(
+                    re.search(
+                        r"(?:--format\b|--pretty\b|--oneline\b|--stat\b|--name-only\b|--name-status\b|\s-p\b|--patch\b)",
+                        low,
+                    )
+                )
+                inject = "-n 30" if has_fmt else "-n 30 --oneline"
+                rewritten = re.sub(r"^(git\s+log)\b", rf"\1 {inject}", cmd, count=1, flags=re.IGNORECASE)
+                label = f"Giới hạn git log -> {inject}"
         elif self.config.bloat_cmd_shield_enabled and re.match(r"^git\s+diff\b", low):
             if not re.search(r"(?:--stat|--shortstat|--name-only|--name-status|--numstat)", low):
-                rewritten = f"{cmd} | {pipe_cap}"
-                label = f"Giới hạn git diff -> {max_lines} dòng đầu"
+                rewritten = build_wrapped_command(
+                    cmd,
+                    py_exe=py_exe,
+                    max_lines=max_lines,
+                    data_dir=eff_data_dir,
+                    conv_id=conv_id,
+                )
+                label = f"Giới hạn git diff qua Output Diet ({max_lines} dòng, giữ nguyên exit code)"
         elif self.config.bloat_cmd_shield_enabled and re.match(r"^(?:get-childitem|gci|ls|dir)\b", low) and ("-recurse" in low or " /s" in low):
             if "-exclude" not in low and "-depth" not in low:
-                rewritten = f"{cmd} | {pipe_cap}"
-                label = f"Giới hạn quét đệ quy -> {max_lines} dòng đầu"
+                rewritten = build_wrapped_command(
+                    cmd,
+                    py_exe=py_exe,
+                    max_lines=max_lines,
+                    data_dir=eff_data_dir,
+                    conv_id=conv_id,
+                )
+                label = f"Giới hạn quét đệ quy qua Output Diet ({max_lines} dòng, giữ nguyên exit code)"
         elif self.config.bloat_cmd_shield_enabled and re.match(r"^(?:get-content|gc|cat|type)\s+", cmd, re.IGNORECASE):
             m_cat = re.match(r"^(?:get-content|gc|cat|type)\s+[\"']?([^\"'\s]+)[\"']?$", cmd, re.IGNORECASE)
             if m_cat:
@@ -645,15 +799,20 @@ class PreflightFilter:
                     except OSError:
                         size_bytes = 0
                     if size_bytes >= self.config.bloat_file_kb_threshold * 1024:
-                        rewritten = f"{cmd} | {pipe_cap}"
+                        rewritten = build_wrapped_command(
+                            cmd,
+                            py_exe=py_exe,
+                            max_lines=max_lines,
+                            data_dir=eff_data_dir,
+                            conv_id=conv_id,
+                        )
                         label = f"Giới hạn đọc log {target.name} ({round(size_bytes / 1024.0, 1)} KB) -> {max_lines} dòng"
         elif self.config.cmd_diet_enabled and is_noisy_command(cmd):
-            py_exe = resolve_console_python()
             rewritten = build_wrapped_command(
                 cmd,
                 py_exe=py_exe,
                 max_lines=self.config.cmd_diet_max_lines,
-                data_dir=data_dir or self.config_path.parent,
+                data_dir=eff_data_dir,
                 conv_id=conv_id,
             )
             rule_id = "CMD_OUTPUT_DIET"
@@ -682,15 +841,26 @@ class PreflightFilter:
         }
 
     def _append_event(self, event: Dict[str, Any]) -> None:
-        try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
-            self._trim_log_if_needed()
-        except OSError:
-            pass
+        from .hook_ipc import _file_lock
+
+        lock_path = self.log_path.with_suffix(".jsonl.lock")
+        with _file_lock(lock_path, timeout_s=0.5):
+            try:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+                self._trim_log_if_needed_unlocked()
+            except OSError:
+                pass
 
     def _trim_log_if_needed(self, max_lines: int = 120) -> None:
+        from .hook_ipc import _file_lock
+
+        lock_path = self.log_path.with_suffix(".jsonl.lock")
+        with _file_lock(lock_path, timeout_s=0.5):
+            self._trim_log_if_needed_unlocked(max_lines=max_lines)
+
+    def _trim_log_if_needed_unlocked(self, max_lines: int = 120) -> None:
         try:
             if not self.log_path.exists() or self.log_path.stat().st_size < 40_000:
                 return

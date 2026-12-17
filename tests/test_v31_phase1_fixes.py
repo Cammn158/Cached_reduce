@@ -241,7 +241,6 @@ class TestPhase1Fixes(unittest.TestCase):
             fake_openai = "sk-" + "1234567890abcdef" + "1234567890abcdef12345678"
             dlp_res = process_antigravity_pre_invocation(
                 {"conversationId": conv_id, "lastUserInput": f"key={fake_openai}"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(dlp_res.get("terminationBehavior"), "terminate")

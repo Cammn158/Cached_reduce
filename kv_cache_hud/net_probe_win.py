@@ -3,9 +3,17 @@ from __future__ import annotations
 import ctypes
 import socket
 import struct
-from ctypes import wintypes
-from dataclasses import dataclass, field
+import sys
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _DWORD = wintypes.DWORD
+else:
+    wintypes = None  # type: ignore[assignment]
+    _DWORD = ctypes.c_uint32
 
 from .config import is_google_ip
 
@@ -35,21 +43,95 @@ ESTATS_PATH_ROD_SIZE = 160
 ERROR_ACCESS_DENIED = 5
 ERROR_INSUFFICIENT_BUFFER = 122
 
-_iphlp = ctypes.windll.iphlpapi
-_shell32 = ctypes.windll.shell32
+_iphlp = ctypes.windll.iphlpapi if sys.platform == "win32" else None
+_shell32 = ctypes.windll.shell32 if sys.platform == "win32" else None
 
 
 class MIB_TCPROW(ctypes.Structure):
     _fields_ = [
-        ("dwState", wintypes.DWORD),
-        ("dwLocalAddr", wintypes.DWORD),
-        ("dwLocalPort", wintypes.DWORD),
-        ("dwRemoteAddr", wintypes.DWORD),
-        ("dwRemotePort", wintypes.DWORD),
+        ("dwState", _DWORD),
+        ("dwLocalAddr", _DWORD),
+        ("dwLocalPort", _DWORD),
+        ("dwRemoteAddr", _DWORD),
+        ("dwRemotePort", _DWORD),
     ]
 
 
+class MIB_TCP6ROW(ctypes.Structure):
+    _fields_ = [
+        ("State", _DWORD),
+        ("LocalAddr", ctypes.c_ubyte * 16),
+        ("dwLocalScopeId", _DWORD),
+        ("dwLocalPort", _DWORD),
+        ("RemoteAddr", ctypes.c_ubyte * 16),
+        ("dwRemoteScopeId", _DWORD),
+        ("dwRemotePort", _DWORD),
+    ]
+
+
+if sys.platform == "win32" and _iphlp is not None and _shell32 is not None:
+    _shell32.IsUserAnAdmin.argtypes = []
+    _shell32.IsUserAnAdmin.restype = ctypes.c_int
+    _iphlp.GetExtendedTcpTable.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_DWORD),
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_ulong,
+    ]
+    _iphlp.GetExtendedTcpTable.restype = ctypes.c_ulong
+    _iphlp.SetPerTcpConnectionEStats.argtypes = [
+        ctypes.POINTER(MIB_TCPROW),
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    _iphlp.SetPerTcpConnectionEStats.restype = ctypes.c_ulong
+    _iphlp.GetPerTcpConnectionEStats.argtypes = [
+        ctypes.POINTER(MIB_TCPROW),
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    _iphlp.GetPerTcpConnectionEStats.restype = ctypes.c_ulong
+    _iphlp.SetPerTcp6ConnectionEStats.argtypes = [
+        ctypes.POINTER(MIB_TCP6ROW),
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    _iphlp.SetPerTcp6ConnectionEStats.restype = ctypes.c_ulong
+    _iphlp.GetPerTcp6ConnectionEStats.argtypes = [
+        ctypes.POINTER(MIB_TCP6ROW),
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    _iphlp.GetPerTcp6ConnectionEStats.restype = ctypes.c_ulong
+
+
 def is_user_admin() -> bool:
+    if _shell32 is None:
+        return False
     try:
         return bool(_shell32.IsUserAnAdmin())
     except OSError:
@@ -143,22 +225,32 @@ class SocketSnapshot:
 class NetProbeWin:
     def __init__(self) -> None:
         self.is_admin = is_user_admin()
-        self._tried_enable: Set[Tuple[int, int, int, int]] = set()
+        self._tried_enable: Set[Tuple[object, ...]] = set()
         self._enable_denied = False
         self._prev_socket_bytes: Dict[Tuple[str, int, str, int], Tuple[int, int, int, int]] = {}
-        self._prev_io: Optional[Tuple[int, int]] = None
         self._known_google_ips: Set[str] = set()
         self._last_active_ip: str = ""
         self._last_sample_ts: float = 0.0
 
-    def _query_tcp_v4(self, target_pids: Set[int]) -> List[Tuple[MIB_TCPROW, SocketSnapshot]]:
-        sz = wintypes.DWORD(0)
-        ret = _iphlp.GetExtendedTcpTable(None, ctypes.byref(sz), False, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+    def _fetch_tcp_table_buf(self, family: int) -> Optional[ctypes.Array[ctypes.c_char]]:
+        if _iphlp is None:
+            return None
+        sz = _DWORD(0)
+        ret = _iphlp.GetExtendedTcpTable(None, ctypes.byref(sz), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
         if ret != ERROR_INSUFFICIENT_BUFFER or sz.value == 0:
-            return []
-        buf = ctypes.create_string_buffer(sz.value)
-        ret = _iphlp.GetExtendedTcpTable(buf, ctypes.byref(sz), False, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
-        if ret != 0:
+            return None
+        for _ in range(3):
+            buf = ctypes.create_string_buffer(sz.value)
+            ret = _iphlp.GetExtendedTcpTable(buf, ctypes.byref(sz), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+            if ret == 0:
+                return buf
+            if ret != ERROR_INSUFFICIENT_BUFFER or sz.value == 0:
+                return None
+        return None
+
+    def _query_tcp_v4(self, target_pids: Set[int]) -> List[Tuple[MIB_TCPROW, SocketSnapshot]]:
+        buf = self._fetch_tcp_table_buf(AF_INET)
+        if buf is None:
             return []
 
         count = struct.unpack_from("<I", buf, 0)[0]
@@ -190,24 +282,19 @@ class NetProbeWin:
             rows.append((MIB_TCPROW(st, la, lp, ra, rp), snap))
         return rows
 
-    def _query_tcp_v6(self, target_pids: Set[int]) -> List[SocketSnapshot]:
-        sz = wintypes.DWORD(0)
-        ret = _iphlp.GetExtendedTcpTable(None, ctypes.byref(sz), False, AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
-        if ret != ERROR_INSUFFICIENT_BUFFER or sz.value == 0:
-            return []
-        buf = ctypes.create_string_buffer(sz.value)
-        ret = _iphlp.GetExtendedTcpTable(buf, ctypes.byref(sz), False, AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
-        if ret != 0:
+    def _query_tcp_v6(self, target_pids: Set[int]) -> List[Tuple[MIB_TCP6ROW, SocketSnapshot]]:
+        buf = self._fetch_tcp_table_buf(AF_INET6)
+        if buf is None:
             return []
 
         count = struct.unpack_from("<I", buf, 0)[0]
-        snaps: List[SocketSnapshot] = []
+        rows: List[Tuple[MIB_TCP6ROW, SocketSnapshot]] = []
         offset = 4
         for idx in range(count):
             pos = offset + idx * 56
             if pos + 56 > len(buf):
                 break
-            l_raw, _lscope, lp, r_raw, _rscope, rp, st, pid = struct.unpack_from("<16sII16sIIII", buf, pos)
+            l_raw, lscope, lp, r_raw, rscope, rp, st, pid = struct.unpack_from("<16sII16sIIII", buf, pos)
             if target_pids and pid not in target_pids:
                 continue
             rport = socket.ntohs(rp & 0xFFFF)
@@ -215,22 +302,31 @@ class NetProbeWin:
                 continue
             lip = socket.inet_ntop(socket.AF_INET6, l_raw)
             rip = socket.inet_ntop(socket.AF_INET6, r_raw)
-            snaps.append(
-                SocketSnapshot(
-                    local_ip=lip,
-                    local_port=socket.ntohs(lp & 0xFFFF),
-                    remote_ip=rip,
-                    remote_port=rport,
-                    state_code=st,
-                    state=MIB_TCP_STATE_NAMES.get(st, str(st)),
-                    pid=pid,
-                    is_google=is_google_ip(rip),
-                )
+            row6 = MIB_TCP6ROW()
+            row6.State = st
+            ctypes.memmove(row6.LocalAddr, l_raw, 16)
+            row6.dwLocalScopeId = lscope
+            row6.dwLocalPort = lp
+            ctypes.memmove(row6.RemoteAddr, r_raw, 16)
+            row6.dwRemoteScopeId = rscope
+            row6.dwRemotePort = rp
+            snap = SocketSnapshot(
+                local_ip=lip,
+                local_port=socket.ntohs(lp & 0xFFFF),
+                remote_ip=rip,
+                remote_port=rport,
+                state_code=st,
+                state=MIB_TCP_STATE_NAMES.get(st, str(st)),
+                pid=pid,
+                is_google=is_google_ip(rip),
             )
-        return snaps
+            rows.append((row6, snap))
+        return rows
 
-    def _read_estats_v4(self, row: MIB_TCPROW, snap: SocketSnapshot) -> None:
-        raw_key = (row.dwLocalAddr, row.dwLocalPort, row.dwRemoteAddr, row.dwRemotePort)
+    def _read_estats_v4(self, row: MIB_TCPROW, snap: SocketSnapshot) -> Tuple[object, ...]:
+        raw_key: Tuple[object, ...] = (4, row.dwLocalAddr, row.dwLocalPort, row.dwRemoteAddr, row.dwRemotePort)
+        if _iphlp is None:
+            return raw_key
         if not self._enable_denied and raw_key not in self._tried_enable:
             self._tried_enable.add(raw_key)
             rw_on = ctypes.create_string_buffer(b"\x01", 1)
@@ -261,13 +357,52 @@ class NetProbeWin:
         if parsed_p:
             snap.smoothed_rtt_ms = parsed_p["smoothed_rtt_ms"]
             snap.pkts_retrans = parsed_p["pkts_retrans"]
+        return raw_key
+
+    def _read_estats_v6(self, row: MIB_TCP6ROW, snap: SocketSnapshot) -> Tuple[object, ...]:
+        raw_key: Tuple[object, ...] = (6, bytes(row.LocalAddr), row.dwLocalPort, bytes(row.RemoteAddr), row.dwRemotePort)
+        if _iphlp is None:
+            return raw_key
+        if not self._enable_denied and raw_key not in self._tried_enable:
+            self._tried_enable.add(raw_key)
+            rw_on = ctypes.create_string_buffer(b"\x01", 1)
+            r1 = _iphlp.SetPerTcp6ConnectionEStats(ctypes.byref(row), ESTATS_TYPE_DATA, rw_on, 0, 1, 0)
+            r2 = _iphlp.SetPerTcp6ConnectionEStats(ctypes.byref(row), ESTATS_TYPE_PATH, rw_on, 0, 1, 0)
+            if r1 == ERROR_ACCESS_DENIED or r2 == ERROR_ACCESS_DENIED:
+                self._enable_denied = True
+
+        rw_data = ctypes.create_string_buffer(1)
+        rod_data = ctypes.create_string_buffer(ESTATS_DATA_ROD_SIZE)
+        ret_d = _iphlp.GetPerTcp6ConnectionEStats(
+            ctypes.byref(row), ESTATS_TYPE_DATA, rw_data, 0, 1, None, 0, 0, rod_data, 0, ESTATS_DATA_ROD_SIZE
+        )
+        parsed_d = parse_estats_data_rod(rw_data.raw[0], rod_data.raw) if ret_d == 0 else None
+
+        rw_path = ctypes.create_string_buffer(1)
+        rod_path = ctypes.create_string_buffer(ESTATS_PATH_ROD_SIZE)
+        ret_p = _iphlp.GetPerTcp6ConnectionEStats(
+            ctypes.byref(row), ESTATS_TYPE_PATH, rw_path, 0, 1, None, 0, 0, rod_path, 0, ESTATS_PATH_ROD_SIZE
+        )
+        parsed_p = parse_estats_path_rod(rw_path.raw[0], rod_path.raw) if ret_p == 0 else None
+
+        if parsed_d:
+            snap.estats_active = True
+            snap.data_bytes_out = parsed_d["data_bytes_out"]
+            snap.data_bytes_in = parsed_d["data_bytes_in"]
+            snap.thru_bytes_acked = parsed_d["thru_bytes_acked"]
+        if parsed_p:
+            snap.smoothed_rtt_ms = parsed_p["smoothed_rtt_ms"]
+            snap.pkts_retrans = parsed_p["pkts_retrans"]
+        return raw_key
 
     def poll(self, now: float, proc_info: Dict[str, object]) -> Dict[str, object]:
         pids = set(proc_info.get("target_pids", []))
         v4_rows = self._query_tcp_v4(pids) if pids else []
-        v6_snaps = self._query_tcp_v6(pids) if pids else []
+        v6_rows = self._query_tcp_v6(pids) if pids else []
 
         sockets: List[SocketSnapshot] = []
+        live_raw_keys: Set[Tuple[object, ...]] = set()
+        live_tuple_keys: Set[Tuple[str, int, str, int]] = set()
         total_delta_out = 0
         total_delta_in = 0
         total_delta_acked = 0
@@ -278,10 +413,12 @@ class NetProbeWin:
         rtts: List[int] = []
         retrans_total = 0
 
-        for row, snap in v4_rows:
-            if snap.state_code == 5:
-                self._read_estats_v4(row, snap)
-            if snap.estats_active:
+        def _process_socket(snap: SocketSnapshot, raw_key: Tuple[object, ...]) -> None:
+            nonlocal total_delta_out, total_delta_in, total_delta_acked, total_retrans_delta
+            nonlocal any_estats, active_ip, active_socket_delta, retrans_total
+            live_raw_keys.add(raw_key)
+            live_tuple_keys.add(snap.tuple_key)
+            if snap.estats_active and snap.is_google:
                 any_estats = True
                 prev = self._prev_socket_bytes.get(snap.tuple_key)
                 if prev:
@@ -308,17 +445,36 @@ class NetProbeWin:
                     active_ip = snap.remote_ip
             sockets.append(snap)
 
-        # EStats thru_bytes_acked starts accumulating only after enabling collection, so compare per-tick deltas.
+        for row, snap in v4_rows:
+            if snap.state_code == 5 and snap.is_google:
+                rk = self._read_estats_v4(row, snap)
+            else:
+                rk = (4, row.dwLocalAddr, row.dwLocalPort, row.dwRemoteAddr, row.dwRemotePort)
+            _process_socket(snap, rk)
+
+        for row6, snap in v6_rows:
+            if snap.state_code == 5 and snap.is_google:
+                rk = self._read_estats_v6(row6, snap)
+            else:
+                rk = (6, bytes(row6.LocalAddr), row6.dwLocalPort, bytes(row6.RemoteAddr), row6.dwRemotePort)
+            _process_socket(snap, rk)
+
+        # Prune closed sockets from state caches to prevent unbounded growth.
+        if self._tried_enable:
+            self._tried_enable.intersection_update(live_raw_keys)
+        if self._prev_socket_bytes:
+            for k in list(self._prev_socket_bytes.keys()):
+                if k not in live_tuple_keys:
+                    self._prev_socket_bytes.pop(k, None)
+
         thru_acked_pending = total_delta_out > total_delta_acked
 
-        sockets.extend(v6_snaps)
-
         established = [s for s in sockets if s.state_code == 5]
-        stalled_states = [s for s in sockets if s.state in ("SYN_SENT", "CLOSE_WAIT")]
-        current_ips = {s.remote_ip for s in established if s.is_google}
-        if not active_ip and established:
-            google_est = [s for s in established if s.is_google]
-            active_ip = (google_est[0] if google_est else established[0]).remote_ip
+        google_established = [s for s in established if s.is_google]
+        stalled_states = [s for s in sockets if s.is_google and s.state == "SYN_SENT"]
+        current_ips = {s.remote_ip for s in google_established}
+        if not active_ip and google_established:
+            active_ip = google_established[0].remote_ip
 
         endpoint_switched = False
         if active_ip and self._last_active_ip and active_ip != self._last_active_ip:
@@ -328,32 +484,23 @@ class NetProbeWin:
             self._last_active_ip = active_ip
         self._known_google_ips.update(current_ips)
 
-        # Fallback byte delta from process I/O counters when TCP EStats cannot be enabled in User mode.
-        io_read = int(proc_info.get("io_read_bytes", 0))
-        io_write = int(proc_info.get("io_write_bytes", 0))
-        approx_out = 0
-        approx_in = 0
-        if self._prev_io is not None and pids:
-            prev_r, prev_w = self._prev_io
-            approx_in = max(0, io_read - prev_r)
-            approx_out = max(0, io_write - prev_w)
-        if pids:
-            self._prev_io = (io_read, io_write)
-
         dt = max(0.05, now - self._last_sample_ts) if self._last_sample_ts > 0 else 0.1
         self._last_sample_ts = now
 
-        eff_out = total_delta_out if any_estats else approx_out
-        eff_in = total_delta_in if any_estats else approx_in
+        # Do NOT spoof disk/SQLite process I/O counters as network bytes in STANDARD_USER mode.
+        eff_out = total_delta_out if any_estats else 0
+        eff_in = total_delta_in if any_estats else 0
         telemetry_mode = "FULL_KERNEL_ESTATS" if any_estats else "STANDARD_USER"
 
         return {
             "telemetry_mode": telemetry_mode,
+            "byte_telemetry_available": any_estats,
             "is_admin": self.is_admin,
             "estats_enabled": any_estats,
             "target_pids": sorted(pids),
             "sockets": [s.to_dict() for s in sockets],
-            "established_count": len(established),
+            "established_count": len(google_established) if google_established else len(established),
+            "google_established_count": len(google_established),
             "stalled_socket_count": len(stalled_states),
             "active_remote_ip": active_ip,
             "google_ips": sorted(current_ips),
@@ -361,8 +508,8 @@ class NetProbeWin:
             "delta_out_bytes": eff_out,
             "delta_in_bytes": eff_in,
             "delta_acked_bytes": total_delta_acked if any_estats else 0,
-            "out_kbps": round((eff_out / 1024.0) / dt, 2),
-            "in_kbps": round((eff_in / 1024.0) / dt, 2),
+            "out_kbps": round((eff_out / 1024.0) / dt, 2) if any_estats else 0.0,
+            "in_kbps": round((eff_in / 1024.0) / dt, 2) if any_estats else 0.0,
             "ack_pending": thru_acked_pending if any_estats else False,
             "smoothed_rtt_ms": round(sum(rtts) / len(rtts), 1) if rtts else 0.0,
             "retrans_total": retrans_total,

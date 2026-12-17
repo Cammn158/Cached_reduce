@@ -1,1 +1,3 @@
-aiohttp>=3.10.0
+# KenShield Defender (Antigravity Plugin-Only)
+# Zero third-party Python runtime dependencies: Python 3.10+ standard library only.
+# UI bundle build dependencies are managed separately in ui_mcp/package.json (Node.js / npm).

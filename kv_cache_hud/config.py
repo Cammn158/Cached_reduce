@@ -13,6 +13,7 @@ DEFAULT_PORT = 3380
 PORT_SCAN_RANGE = range(3380, 3391)
 
 GOOGLE_IPV4_CIDRS: Tuple[str, ...] = (
+    # Core Google frontends (googleapis.com / gstatic / 1e100)
     "172.217.0.0/16",
     "142.250.0.0/15",
     "172.253.0.0/16",
@@ -22,11 +23,13 @@ GOOGLE_IPV4_CIDRS: Tuple[str, ...] = (
     "64.233.160.0/19",
     "209.85.128.0/17",
     "216.239.32.0/19",
+    # Broad GCP ranges (Vertex/Cloud APIs + third-party GCP tenants); scoped via language_server PID filtering.
     "34.0.0.0/9",
     "35.184.0.0/13",
 )
 
 GOOGLE_IPV6_CIDRS: Tuple[str, ...] = (
+    "2001:4860::/32",
     "2404:6800::/32",
     "2607:f8b0::/32",
     "2800:3f0::/32",
@@ -87,6 +90,11 @@ class HudSettings:
     lifetime_guard_rescued_tokens: int = 0
     lifetime_handoff_rescued_tokens: int = 0
     lifetime_live_steps: int = 0
+    lifetime_observed_cache_read_tokens: int = 0
+    lifetime_observed_fresh_input_tokens: int = 0
+    lifetime_observed_output_tokens: int = 0
+    lifetime_modeled_handoff_tokens: int = 0
+    claimed_handoff_cycles: List[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> "HudSettings":
@@ -116,9 +124,31 @@ class HudSettings:
             merged["parallel_window"] = "active"
         merged["selected_workspace"] = str(merged.get("selected_workspace") or "")
         merged["include_subagents"] = bool(merged.get("include_subagents", True))
+        if not isinstance(merged.get("claimed_handoff_cycles"), list):
+            merged["claimed_handoff_cycles"] = []
+        else:
+            merged["claimed_handoff_cycles"] = [
+                str(x).strip() for x in merged["claimed_handoff_cycles"] if str(x).strip()
+            ][-100:]
+        for int_key in (
+            "lifetime_saved_tokens",
+            "lifetime_guard_rescued_tokens",
+            "lifetime_handoff_rescued_tokens",
+            "lifetime_live_steps",
+            "lifetime_observed_cache_read_tokens",
+            "lifetime_observed_fresh_input_tokens",
+            "lifetime_observed_output_tokens",
+            "lifetime_modeled_handoff_tokens",
+        ):
+            try:
+                merged[int_key] = max(0, int(merged.get(int_key, 0) or 0))
+            except (TypeError, ValueError):
+                merged[int_key] = 0
         return cls(**merged)
 
     def save(self, path: Path) -> None:
+        if len(self.claimed_handoff_cycles) > 100:
+            self.claimed_handoff_cycles = list(self.claimed_handoff_cycles[-100:])
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         try:

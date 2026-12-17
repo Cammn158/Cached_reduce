@@ -43,7 +43,6 @@ class TestV2BreakthroughFeatures(unittest.TestCase):
 
             blocked = process_antigravity_pre_invocation(
                 {"conversationId": "conv-heavy", "lastUserInput": "sửa nút bấm giúp", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(blocked.get("terminationBehavior"), "terminate")
@@ -52,7 +51,6 @@ class TestV2BreakthroughFeatures(unittest.TestCase):
             # Explicit !go bypass proceeds cleanly without termination.
             bypassed = process_antigravity_pre_invocation(
                 {"conversationId": "conv-heavy", "lastUserInput": "!go tiếp tục phiên cũ", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertNotEqual(bypassed.get("terminationBehavior"), "terminate")
@@ -201,7 +199,7 @@ class TestV2BreakthroughFeatures(unittest.TestCase):
                     tool_calls=["edit_file"],
                 )
             )
-            md = build_handoff_prompt(ledger, include_git=True)
+            md = build_handoff_prompt(ledger, include_git=True, data_dir=Path(td) / "data")
             self.assertIn("Git Branch:", md)
             self.assertIn("app.py", md)
             self.assertIn("Finish v2 tests", md)
@@ -263,8 +261,9 @@ class TestV2BreakthroughFeatures(unittest.TestCase):
         ana = build_cost_analytics([ledger], now=now, days=7)
         self.assertEqual(len(ana["daily_burn"]), 1)
         self.assertEqual(ana["daily_burn"][0]["fresh_tokens"], 20000)
+        # Causal attribution: big.log requested in step 1 receives step 2's delta_context (2000).
         self.assertEqual(ana["top_files"][0]["name"], "big.log")
-        self.assertEqual(ana["top_files"][0]["total_delta"], 20000)
+        self.assertEqual(ana["top_files"][0]["total_delta"], 2000)
         self.assertEqual(ana["top_tools"][0]["tool"], "read_file")
 
 

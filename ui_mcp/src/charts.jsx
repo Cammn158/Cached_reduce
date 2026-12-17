@@ -152,7 +152,10 @@ export function StepsBarChart({ steps = [], maxBars = 40 }) {
           </div>
           <div className="ks-tt-row">
             <span>Cache Read</span>
-            <strong className="t-green">{fmtTok(hovered.cache_read_tokens)} ({Number(hovered.cache_ratio || 0).toFixed(0)}%)</strong>
+            <strong className="t-green">
+              {fmtTok(hovered.cache_read_tokens)} (
+              {(Number(hovered.cache_ratio || 0) <= 1 ? Number(hovered.cache_ratio || 0) * 100 : Number(hovered.cache_ratio || 0)).toFixed(0)}%)
+            </strong>
           </div>
           <div className="ks-tt-row">
             <span>Fresh Input</span>
@@ -175,6 +178,22 @@ export function NetLiveUPlot({ history = [] }) {
   const hostRef = useRef(null);
   const plotRef = useRef(null);
   const [width, setWidth] = useState(360);
+  const [themeTick, setThemeTick] = useState(0);
+
+  useEffect(() => {
+    const bump = () => setThemeTick((v) => v + 1);
+    const mo = new MutationObserver(bump);
+    mo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "style", "data-theme"],
+    });
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    mq?.addEventListener?.("change", bump);
+    return () => {
+      mo.disconnect();
+      mq?.removeEventListener?.("change", bump);
+    };
+  }, []);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -276,7 +295,7 @@ export function NetLiveUPlot({ history = [] }) {
         plotRef.current = null;
       }
     };
-  }, [width]);
+  }, [width, themeTick]);
 
   useEffect(() => {
     if (plotRef.current) {

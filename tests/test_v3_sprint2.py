@@ -86,7 +86,7 @@ class TestKenShieldSprint2(unittest.TestCase):
             src_file.write_text("def greet(name):\n    return f'hi {name}'\n", encoding="utf-8")
 
             engine = HudEngine(antigravity_dir=agy, data_dir=root / "data", enable_os_toast=False, plugin_mode=True)
-            srv = KvCacheMcpAppServer(engine=engine, app_html_path=html_file)
+            srv = KvCacheMcpAppServer(engine=engine, app_html_path=html_file, allowed_roots=[root])
 
             tools_resp = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
             assert tools_resp is not None
@@ -248,7 +248,10 @@ class TestKenShieldSprint2(unittest.TestCase):
 
     def test_install_plugin_wires_session_start_hook(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            out_dir = install_plugin(target_dir=Path(td) / "kv-cache-hud", skip_ui_build=True)
+            root = Path(td)
+            fake_html = root / "app.html"
+            fake_html.write_text("<!doctype html><html><body>OK</body></html>", encoding="utf-8")
+            out_dir = install_plugin(target_dir=root / "kv-cache-hud", app_html_path=fake_html)
             hooks = json.loads((out_dir / "hooks.json").read_text(encoding="utf-8"))
             self.assertIn("SessionStart", hooks["kv-cache-hud-guard"])
 

@@ -71,6 +71,7 @@ class TestKenShieldSprint3(unittest.TestCase):
                 ledger,
                 include_git=False,
                 hygiene={"score": 52, "grade": "NOISY"},
+                data_dir=root / "data",
             )
             self.assertIn("KenShield Context Handoff v3", md)
             self.assertIn("52/100 (NOISY)", md)
@@ -118,14 +119,17 @@ class TestKenShieldSprint3(unittest.TestCase):
                 attach_git_status=True,
                 attach_symbols=True,
                 diet_mode="diff_only",
+                data_dir=root / "data",
             )
-            self.assertTrue(res["ok"])
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["blocked"])
+            self.assertEqual(res["compiled_prompt"], "")
             self.assertEqual(res["preflight_decision"], "BLOCK")
             self.assertEqual(res["redacted_count"], 1)
-            self.assertNotIn(fake_key, res["compiled_prompt"])
-            self.assertIn("[REDACTED:SECRET_ANTHROPIC_KEY]", res["compiled_prompt"])
-            self.assertIn("calc.py", res["compiled_prompt"])
-            self.assertIn("`add`", res["compiled_prompt"])
+            self.assertNotIn(fake_key, res["masked_preview"])
+            self.assertIn("[REDACTED:SECRET_ANTHROPIC_KEY]", res["masked_preview"])
+            self.assertIn("calc.py", res["masked_preview"])
+            self.assertIn("`add`", res["masked_preview"])
             self.assertTrue(res["cold_cache_risk"])
             self.assertEqual(res["recommended_target"], "new")
             self.assertGreater(res["predicted_fresh_same_session"], 140_000)

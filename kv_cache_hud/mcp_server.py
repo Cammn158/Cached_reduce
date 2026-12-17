@@ -9,8 +9,9 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from . import __version__
 from .ast_reader import code_outline, read_symbol
 from .code_graph import query_graph_impact, render_graph_map
 from .config import project_root_dir
@@ -22,12 +23,14 @@ from .customization_scanner import (
 from .handoff_builder import build_handoff_prompt
 from .hook_ipc import resolve_data_dir
 from .network_tuner import apply_keepalive_15s, restore_keepalive_default
+from .preflight_filter import is_sensitive_file_path
 from .prompt_compiler import compile_prompt
 from .server import HudEngine
 
 APP_URI = "ui://kv-cache-hud/app.html"
 APP_MIME = "text/html;profile=mcp-app"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+MAX_AST_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for AST reads
 
 
 def _compact_state_for_mcp(state: Dict[str, Any], max_steps: int = 180, max_sessions: int = 60) -> Dict[str, Any]:
@@ -56,6 +59,7 @@ def _resolve_app_html_path(explicit: Optional[Path] = None) -> Optional[Path]:
     candidates.extend(
         [
             root / "ui" / "app.html",
+            root.parent / "ui" / "app.html",
             root / "ui_mcp" / "dist" / "app.html",
             root / "plugin" / "ui" / "app.html",
         ]
@@ -71,9 +75,75 @@ class KvCacheMcpAppServer:
         self,
         engine: HudEngine,
         app_html_path: Optional[Path] = None,
+        allowed_roots: Optional[List[Path]] = None,
     ) -> None:
         self.engine = engine
         self.app_html_path = app_html_path
+        self._allowed_roots: List[Path] = [Path(p).resolve() for p in (allowed_roots or [])]
+        self.last_ui_activity_ts: float = 0.0
+
+    def _active_workspace_roots(self) -> List[Path]:
+        roots: List[Path] = list(self._allowed_roots)
+        seen = {str(p).lower() for p in roots}
+
+        def _add(raw: Any) -> None:
+            s = str(raw or "").strip()
+            if not s:
+                return
+            try:
+                p = Path(s).resolve()
+            except OSError:
+                return
+            if p.is_dir() and str(p).lower() not in seen:
+                seen.add(str(p).lower())
+                roots.append(p)
+
+        for ledger in self.engine.transcript.sessions.values():
+            _add(ledger.workspace_path)
+        for ws in self.engine.hook_tailer.workspace_by_sid.values():
+            _add(ws)
+        _add(self.engine.settings.selected_workspace)
+        return roots
+
+    def _is_within_workspaces(self, target: Path) -> bool:
+        roots = self._active_workspace_roots()
+        if not roots:
+            return False
+        try:
+            resolved = target.resolve()
+        except OSError:
+            return False
+        for ws in roots:
+            try:
+                if resolved.is_relative_to(ws):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _validate_ast_read_path(self, raw_path: str) -> Tuple[Optional[Path], str]:
+        cleaned = (raw_path or "").strip()
+        if not cleaned:
+            return None, "Missing required argument: path"
+        if is_sensitive_file_path(cleaned):
+            return None, f"Access denied: sensitive file path blocked ({Path(cleaned).name})."
+        try:
+            resolved = Path(cleaned).resolve()
+        except OSError as exc:
+            return None, f"Invalid path: {exc}"
+        if is_sensitive_file_path(str(resolved)):
+            return None, f"Access denied: sensitive file target blocked ({resolved.name})."
+        if not self._is_within_workspaces(resolved):
+            return None, "Access denied: path is outside active workspace roots."
+        if not resolved.is_file():
+            return None, f"File not found: {resolved.name}"
+        try:
+            size = resolved.stat().st_size
+        except OSError as exc:
+            return None, f"Cannot stat file: {exc}"
+        if size > MAX_AST_FILE_BYTES:
+            return None, f"File exceeds {MAX_AST_FILE_BYTES // (1024 * 1024)} MiB AST read limit ({size:,} bytes)."
+        return resolved, ""
 
     def _ensure_state(self) -> Dict[str, Any]:
         if not self.engine._latest_state:
@@ -330,121 +400,126 @@ class KvCacheMcpAppServer:
         return self._tool_result(f"Unknown tool: {name}", {"ok": False, "error": f"Unknown tool: {name}"}, is_error=True)
 
     def _handle_open_hud(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        changed = False
-        scope = str(args.get("scope") or "").strip()
-        if scope in ("parallel", "workspace", "session"):
-            self.engine.settings.view_scope = scope
-            changed = True
-        sid = str(args.get("session_id") or "").strip()
-        if sid:
-            self.engine.settings.pinned_session_id = sid
-            self.engine.settings.auto_follow = False
-            self.engine.settings.view_scope = "session"
-            changed = True
-        if changed:
-            self.engine.settings.save(self.engine.settings_path)
-            state, _ = self.engine.tick_once(force_all=False)
-        else:
-            state = self._ensure_state()
+        with self.engine._tick_lock:
+            changed = False
+            scope = str(args.get("scope") or "").strip()
+            if scope in ("parallel", "workspace", "session"):
+                self.engine.settings.view_scope = scope
+                changed = True
+            sid = str(args.get("session_id") or "").strip()
+            if sid:
+                self.engine.settings.pinned_session_id = sid
+                self.engine.settings.auto_follow = False
+                self.engine.settings.view_scope = "session"
+                changed = True
+            if changed:
+                self.engine.save_settings()
+                state, _ = self.engine.tick_once(force_all=False)
+            else:
+                state = self._ensure_state()
 
-        compact = _compact_state_for_mcp(state)
-        compact["miss_reasons_summary"] = self.engine.build_miss_reasons_summary()
-        tab = str(args.get("tab") or "").strip()
-        if tab in ("overview", "projects", "steps", "network", "agent", "promptlab"):
-            compact["initial_tab"] = tab
+            compact = _compact_state_for_mcp(state)
+            compact["miss_reasons_summary"] = self.engine.build_miss_reasons_summary()
+            tab = str(args.get("tab") or "").strip()
+            if tab in ("overview", "projects", "steps", "network", "agent", "promptlab"):
+                compact["initial_tab"] = tab
 
-        active = state.get("active_session") or {}
-        scope_sum = state.get("scope_summary") or {}
-        summary = (
-            f"KenShield Defender opened | scope={self.engine.settings.view_scope} | "
-            f"active={active.get('title') or 'none'} | ctx={active.get('current_context', 0):,} tok | "
-            f"cache={active.get('cache_pct', 0)}% | ttl={active.get('ttl_remaining_s', 0)}s | "
-            f"warm_sessions={scope_sum.get('warm_count', 0)}"
-        )
-        return self._tool_result(summary, compact)
+            active = state.get("active_session") or {}
+            scope_sum = state.get("scope_summary") or {}
+            summary = (
+                f"KenShield Defender opened | scope={self.engine.settings.view_scope} | "
+                f"active={active.get('title') or 'none'} | ctx={active.get('current_context', 0):,} tok | "
+                f"cache={active.get('cache_pct', 0)}% | ttl={active.get('ttl_remaining_s', 0)}s | "
+                f"warm_sessions={scope_sum.get('warm_count', 0)}"
+            )
+            return self._tool_result(summary, compact)
 
     def _handle_get_cache_health(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        state = self._ensure_state()
-        sid = str(args.get("session_id") or "").strip()
-        ledger = self.engine.transcript.sessions.get(sid) if sid else self.engine._active_ledger()
-        if ledger is None:
-            return self._tool_result(
-                "No active Antigravity session detected yet.",
-                {"ok": False, "error": "No active session"},
+        with self.engine._tick_lock:
+            state = self._ensure_state()
+            sid = str(args.get("session_id") or "").strip()
+            ledger = self.engine.transcript.sessions.get(sid) if sid else self.engine._active_ledger()
+            if ledger is None:
+                return self._tool_result(
+                    "No active Antigravity session detected yet.",
+                    {"ok": False, "error": "No active session"},
+                )
+
+            sessions = state.get("sessions") or []
+            summary_row = next((s for s in sessions if s.get("session_id") == ledger.session_id), None) or {}
+            ctx = int(summary_row.get("current_context", 0))
+            ttl = float(summary_row.get("ttl_remaining_s", 0.0))
+            cache_pct = float(summary_row.get("cache_pct", 0.0))
+            miss_count = int(summary_row.get("cache_miss_count", ledger.cache_miss_count))
+            bloat_steps = sum(1 for st in ledger.steps if st.is_bloat)
+            guard_min_tokens = max(
+                10_000,
+                min(
+                    int(self.engine.settings.auto_guard_tokens or 50_000),
+                    int(self.engine.preflight.config.cold_cache_min_tokens or 80_000),
+                ),
             )
 
-        sessions = state.get("sessions") or []
-        summary_row = next((s for s in sessions if s.get("session_id") == ledger.session_id), None) or {}
-        ctx = int(summary_row.get("current_context", 0))
-        ttl = float(summary_row.get("ttl_remaining_s", 0.0))
-        cache_pct = float(summary_row.get("cache_pct", 0.0))
-        miss_count = int(summary_row.get("cache_miss_count", ledger.cache_miss_count))
-        bloat_steps = sum(1 for st in ledger.steps if st.is_bloat)
-        guard_min_tokens = max(
-            10_000,
-            min(
-                int(self.engine.settings.auto_guard_tokens or 50_000),
-                int(self.engine.preflight.config.cold_cache_min_tokens or 80_000),
-            ),
-        )
+            if ttl <= 0.0 and ctx >= guard_min_tokens:
+                action = "HANDOFF_NOW"
+            elif 0.0 < ttl <= 60.0 and ctx >= guard_min_tokens:
+                action = "KEEP_WARM_SOON"
+            elif bloat_steps >= 2:
+                action = "WATCH_BLOAT"
+            else:
+                action = "HEALTHY"
 
-        if ttl <= 0.0 and ctx >= guard_min_tokens:
-            action = "HANDOFF_NOW"
-        elif 0.0 < ttl <= 60.0 and ctx >= guard_min_tokens:
-            action = "KEEP_WARM_SOON"
-        elif bloat_steps >= 2:
-            action = "WATCH_BLOAT"
-        else:
-            action = "HEALTHY"
+            preflight_state = state.get("preflight") or {}
+            shadow_tax = (state.get("customizations") or {}).get("shadow_tax") or {}
+            hygiene = state.get("context_hygiene") or {}
+            data: Dict[str, Any] = {
+                "ok": True,
+                "session_id": ledger.session_id,
+                "title": summary_row.get("title") or ledger.title or ledger.session_id[:12],
+                "model": summary_row.get("current_model") or ledger.current_model,
+                "context_tokens": ctx,
+                "cache_pct": cache_pct,
+                "total_fresh_input": ledger.total_fresh_input,
+                "total_cache_read": ledger.total_cache_read,
+                "llm_steps": len(ledger.steps),
+                "miss_count": miss_count,
+                "bloat_steps": bloat_steps,
+                "ttl_remaining_s": round(ttl, 1),
+                "recommended_action": action,
+                "hygiene_score": int(hygiene.get("score", 100)),
+                "hygiene_grade": str(hygiene.get("grade") or "CLEAN"),
+                "rot_warning": bool(hygiene.get("rot_warning", False)),
+                "tier_headline": str((state.get("tier_advisor") or {}).get("headline") or ""),
+                "bloat_shield_interventions": int(preflight_state.get("bloat_shield_count", 0)),
+                "cold_cache_blocks": int(preflight_state.get("cold_cache_blocks_count", 0)),
+                "doom_loop_breaks": int(preflight_state.get("doom_loop_breaks_count", 0)),
+                "dup_read_blocks": int(preflight_state.get("dup_read_blocks_count", 0)),
+                "dup_read_saved_tokens": int(preflight_state.get("dup_read_saved_tokens", 0)),
+                "cmd_diet_saved_tokens": int(preflight_state.get("cmd_diet_saved_tokens", 0)),
+                "spend_cap_hits": int(preflight_state.get("spend_cap_hits_count", 0)),
+                "unverified_edit_stops": int(preflight_state.get("unverified_edit_stops_count", 0)),
+                "shadow_tax_tokens": int(shadow_tax.get("total_shadow_tax_tokens", 0)),
+                "median_warm_fresh_per_step": int((state.get("analytics") or {}).get("median_warm_fresh_per_step", 0)),
+            }
+            if bool(args.get("include_handoff_hint", False)) and (action == "HANDOFF_NOW" or ctx >= self.engine.preflight.config.cold_cache_min_tokens):
+                alias = self.engine.settings.session_aliases.get(ledger.session_id, "")
+                data["handoff_markdown"] = build_handoff_prompt(
+                    ledger, alias=alias, hygiene=hygiene, data_dir=self.engine.data_dir
+                )
 
-        preflight_state = state.get("preflight") or {}
-        shadow_tax = (state.get("customizations") or {}).get("shadow_tax") or {}
-        hygiene = state.get("context_hygiene") or {}
-        data: Dict[str, Any] = {
-            "ok": True,
-            "session_id": ledger.session_id,
-            "title": summary_row.get("title") or ledger.title or ledger.session_id[:12],
-            "model": summary_row.get("current_model") or ledger.current_model,
-            "context_tokens": ctx,
-            "cache_pct": cache_pct,
-            "total_fresh_input": ledger.total_fresh_input,
-            "total_cache_read": ledger.total_cache_read,
-            "llm_steps": len(ledger.steps),
-            "miss_count": miss_count,
-            "bloat_steps": bloat_steps,
-            "ttl_remaining_s": round(ttl, 1),
-            "recommended_action": action,
-            "hygiene_score": int(hygiene.get("score", 100)),
-            "hygiene_grade": str(hygiene.get("grade") or "CLEAN"),
-            "rot_warning": bool(hygiene.get("rot_warning", False)),
-            "tier_headline": str((state.get("tier_advisor") or {}).get("headline") or ""),
-            "bloat_shield_interventions": int(preflight_state.get("bloat_shield_count", 0)),
-            "cold_cache_blocks": int(preflight_state.get("cold_cache_blocks_count", 0)),
-            "doom_loop_breaks": int(preflight_state.get("doom_loop_breaks_count", 0)),
-            "dup_read_blocks": int(preflight_state.get("dup_read_blocks_count", 0)),
-            "dup_read_saved_tokens": int(preflight_state.get("dup_read_saved_tokens", 0)),
-            "cmd_diet_saved_tokens": int(preflight_state.get("cmd_diet_saved_tokens", 0)),
-            "spend_cap_hits": int(preflight_state.get("spend_cap_hits_count", 0)),
-            "unverified_edit_stops": int(preflight_state.get("unverified_edit_stops_count", 0)),
-            "shadow_tax_tokens": int(shadow_tax.get("total_shadow_tax_tokens", 0)),
-            "median_warm_fresh_per_step": int((state.get("analytics") or {}).get("median_warm_fresh_per_step", 0)),
-        }
-        if bool(args.get("include_handoff_hint", False)) and (action == "HANDOFF_NOW" or ctx >= self.engine.preflight.config.cold_cache_min_tokens):
-            alias = self.engine.settings.session_aliases.get(ledger.session_id, "")
-            data["handoff_markdown"] = build_handoff_prompt(ledger, alias=alias, hygiene=hygiene)
-
-        text = (
-            f"[{data['title']}] model={data['model']} | ctx={ctx:,} tok | cache={cache_pct}% | "
-            f"TTL={ttl:.0f}s | misses={miss_count} | bloat_steps={bloat_steps} | action={action}"
-        )
-        return self._tool_result(text, data)
+            text = (
+                f"[{data['title']}] model={data['model']} | ctx={ctx:,} tok | cache={cache_pct}% | "
+                f"TTL={ttl:.0f}s | misses={miss_count} | bloat_steps={bloat_steps} | action={action}"
+            )
+            return self._tool_result(text, data)
 
     def _handle_code_outline(self, args: Dict[str, Any]) -> Dict[str, Any]:
         raw_path = str(args.get("path") or "").strip()
-        if not raw_path:
-            return self._tool_result("Missing required argument: path", {"ok": False, "error": "Missing path"}, is_error=True)
+        target, err = self._validate_ast_read_path(raw_path)
+        if target is None:
+            return self._tool_result(err, {"ok": False, "error": err}, is_error=True)
         max_symbols = int(args.get("max_symbols") or 100)
-        res = code_outline(Path(raw_path), max_symbols=max(1, min(max_symbols, 400)))
+        res = code_outline(target, max_symbols=max(1, min(max_symbols, 400)))
         if not res.get("ok"):
             return self._tool_result(str(res.get("error") or "Outline failed"), res, is_error=True)
         return self._tool_result(str(res["text"]), {k: v for k, v in res.items() if k != "text"})
@@ -458,10 +533,13 @@ class KvCacheMcpAppServer:
                 {"ok": False, "error": "Missing path or symbol"},
                 is_error=True,
             )
+        target, err = self._validate_ast_read_path(raw_path)
+        if target is None:
+            return self._tool_result(err, {"ok": False, "error": err}, is_error=True)
         include_imports = bool(args.get("include_imports", True))
         max_lines = int(args.get("max_lines") or 220)
         res = read_symbol(
-            Path(raw_path),
+            target,
             symbol=symbol,
             include_imports=include_imports,
             max_lines=max(10, min(max_lines, 600)),
@@ -505,39 +583,57 @@ class KvCacheMcpAppServer:
         return self._tool_result(str(res["text"]), {k: v for k, v in res.items() if k != "text"})
 
     def _handle_poll_state(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        state = self._ensure_state()
-        compact = _compact_state_for_mcp(state)
-        if bool(args.get("include_miss_reasons", False)):
-            compact["miss_reasons_summary"] = self.engine.build_miss_reasons_summary()
-        return self._tool_result("ok", compact)
+        self.last_ui_activity_ts = time.monotonic()
+        with self.engine._tick_lock:
+            state = self._ensure_state()
+            compact = _compact_state_for_mcp(state)
+            if bool(args.get("include_miss_reasons", False)):
+                compact["miss_reasons_summary"] = self.engine.build_miss_reasons_summary()
+            return self._tool_result("ok", compact)
 
     def _handle_handoff(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        sid = str(args.get("session_id") or "").strip()
-        claim = bool(args.get("claim", False))
-        ledger = self.engine.transcript.sessions.get(sid) if sid else self.engine._active_ledger()
-        alias = self.engine.settings.session_aliases.get(ledger.session_id, "") if ledger else ""
-        state = self._ensure_state()
-        active_sess = state.get("active_session") or {}
-        hyg = state.get("context_hygiene") if (ledger and active_sess.get("session_id") == ledger.session_id) else None
-        md = build_handoff_prompt(ledger, alias=alias, hygiene=hyg)
-        claimed = 0
-        if claim and ledger is not None:
-            claimed = self.engine.savings.record_handoff_cutloss(
-                ledger, md, time.time(), self.engine.settings.ttl_seconds, self.engine.settings
-            )
-            if claimed > 0:
-                self.engine.settings.save(self.engine.settings_path)
-                self.engine.tick_once(force_all=False)
-        res = {
-            "ok": ledger is not None,
-            "session_id": ledger.session_id if ledger else "",
-            "workspace_path": ledger.workspace_path if ledger else "",
-            "markdown": md,
-            "claimed_saved_tokens": claimed,
-        }
-        return self._tool_result("handoff", res)
+        with self.engine._tick_lock:
+            sid = str(args.get("session_id") or "").strip()
+            claim = bool(args.get("claim", False))
+            ledger = self.engine.transcript.sessions.get(sid) if sid else self.engine._active_ledger()
+            alias = self.engine.settings.session_aliases.get(ledger.session_id, "") if ledger else ""
+            state = self._ensure_state()
+            active_sess = state.get("active_session") or {}
+            hyg = state.get("context_hygiene") if (ledger and active_sess.get("session_id") == ledger.session_id) else None
+            md = build_handoff_prompt(ledger, alias=alias, hygiene=hyg, data_dir=self.engine.data_dir)
+            shadow_tax = int(((state.get("customizations") or {}).get("shadow_tax") or {}).get("total_shadow_tax_tokens", 0))
+            modeled = 0
+            claimed = 0
+            if ledger is not None:
+                modeled = self.engine.savings.record_handoff_rescue(
+                    ledger,
+                    md,
+                    time.time(),
+                    self.engine.settings.ttl_seconds,
+                    self.engine.settings,
+                    shadow_tax_tokens=shadow_tax,
+                    confirmed=claim,
+                )
+                if claim and modeled > 0:
+                    claimed = modeled
+                    self.engine.save_settings()
+                    self.engine.tick_once(force_all=False)
+            res = {
+                "ok": ledger is not None,
+                "session_id": ledger.session_id if ledger else "",
+                "workspace_path": ledger.workspace_path if ledger else "",
+                "markdown": md,
+                "claimed_saved_tokens": claimed,
+                "modeled_saved_tokens": modeled,
+                "shadow_tax_tokens": shadow_tax,
+            }
+            return self._tool_result("handoff", res)
 
     def _handle_preflight(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        with self.engine._tick_lock:
+            return self._handle_preflight_unlocked(args)
+
+    def _handle_preflight_unlocked(self, args: Dict[str, Any]) -> Dict[str, Any]:
         action = str(args.get("action") or "").strip()
         data = args.get("payload") if isinstance(args.get("payload"), dict) else {}
 
@@ -559,7 +655,19 @@ class KvCacheMcpAppServer:
                 },
             )
         if action == "save_rules":
+            disabling_security = (
+                ("master_enabled" in data and not bool(data["master_enabled"]))
+                or ("block_secrets" in data and not bool(data["block_secrets"]))
+                or ("block_aup_hard" in data and not bool(data["block_aup_hard"]))
+            )
+            if disabling_security and not bool(data.get("confirm_disable_security", False)):
+                return self._tool_result(
+                    "Disabling core security/DLP shields requires confirm_disable_security=True.",
+                    {"ok": False, "error": "Disabling core security/DLP shields requires explicit confirmation."},
+                    is_error=True,
+                )
             cfg = self.engine.preflight.save_config(data)
+            self.engine._rules_mtime = self.engine._stat_mtime_ns(self.engine.preflight.config_path)
             self.engine.tick_once(force_all=False)
             return self._tool_result("saved", {"ok": True, "config": asdict(cfg)})
         if action == "compile_prompt":
@@ -571,6 +679,7 @@ class KvCacheMcpAppServer:
                 s_row = next((s for s in (state.get("sessions") or []) if s.get("session_id") == ledger.session_id), None)
                 if s_row is not None:
                     fsm_ttl = float(s_row.get("ttl_remaining_s", fsm_ttl))
+            shadow_tax = int(((state.get("customizations") or {}).get("shadow_tax") or {}).get("total_shadow_tax_tokens", 0))
             raw_targets = data.get("target_files")
             tfiles = [str(x) for x in raw_targets] if isinstance(raw_targets, list) else None
             res = compile_prompt(
@@ -584,6 +693,8 @@ class KvCacheMcpAppServer:
                 attach_symbols=bool(data.get("attach_symbols", True)),
                 diet_mode=str(data.get("diet_mode") or "diff_only"),
                 target_files=tfiles,
+                data_dir=self.engine.data_dir,
+                shadow_tax_tokens=shadow_tax,
             )
             return self._tool_result("compile_prompt", res)
         if action == "clear_events":
@@ -593,6 +704,11 @@ class KvCacheMcpAppServer:
         return self._tool_result(f"Unknown preflight action: {action}", {"ok": False}, is_error=True)
 
     def _handle_control(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        with self.engine._tick_lock:
+            return self._handle_control_unlocked(args)
+
+    def _handle_control_unlocked(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        self.last_ui_activity_ts = time.monotonic()
         action = str(args.get("action") or "").strip()
         data = args.get("payload") if isinstance(args.get("payload"), dict) else {}
 
@@ -615,7 +731,7 @@ class KvCacheMcpAppServer:
                 self.engine.settings.selected_workspace = str(data["selected_workspace"] or "")
             if "include_subagents" in data:
                 self.engine.settings.include_subagents = bool(data["include_subagents"])
-            self.engine.settings.save(self.engine.settings_path)
+            self.engine.save_settings()
             state, _ = self.engine.tick_once(force_all=False)
             return self._tool_result("ok", {"ok": True, "state": _compact_state_for_mcp(state)})
 
@@ -627,7 +743,7 @@ class KvCacheMcpAppServer:
                     self.engine.settings.session_aliases[sid] = alias
                 else:
                     self.engine.settings.session_aliases.pop(sid, None)
-                self.engine.settings.save(self.engine.settings_path)
+                self.engine.save_settings()
                 self.engine.tick_once(force_all=False)
             return self._tool_result("ok", {"ok": True})
 
@@ -639,7 +755,7 @@ class KvCacheMcpAppServer:
                     self.engine.settings.session_tags[sid] = tag[:32]
                 else:
                     self.engine.settings.session_tags.pop(sid, None)
-                self.engine.settings.save(self.engine.settings_path)
+                self.engine.save_settings()
                 self.engine.tick_once(force_all=False)
             return self._tool_result("ok", {"ok": True})
 
@@ -647,12 +763,24 @@ class KvCacheMcpAppServer:
             mode = str(data.get("mode") or "hide").strip()
             if mode not in ("hide", "purge_disk"):
                 return self._tool_result("invalid_mode", {"ok": False, "error": "Chế độ xóa không hợp lệ."}, is_error=True)
+            if mode == "purge_disk" and not bool(data.get("confirm", False)):
+                return self._tool_result(
+                    "purge_disk requires explicit confirm=True.",
+                    {"ok": False, "error": "Thao tác purge_disk yêu cầu confirm=True."},
+                    is_error=True,
+                )
             preset = str(data.get("preset") or "").strip()
             if preset:
                 target_ids = self.engine.select_preset_session_ids(preset, time.time())
             else:
                 raw_ids = data.get("session_ids") or []
-                target_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+                if not isinstance(raw_ids, list):
+                    return self._tool_result("invalid_ids", {"ok": False, "error": "session_ids phải là danh sách."}, is_error=True)
+                target_ids = [
+                    str(x).strip()
+                    for x in raw_ids[:100]
+                    if isinstance(x, str) and str(x).strip() and "/" not in x and "\\" not in x and ".." not in x
+                ]
             if mode == "purge_disk":
                 res = self.engine.transcript.purge_sessions_disk(target_ids)
             else:
@@ -667,7 +795,7 @@ class KvCacheMcpAppServer:
                 if mode == "purge_disk":
                     self.engine.settings.session_aliases.pop(sid, None)
                     self.engine.settings.session_tags.pop(sid, None)
-            self.engine.settings.save(self.engine.settings_path)
+            self.engine.save_settings()
             self.engine.tick_once(force_all=True)
             out_res = {
                 "ok": True,
@@ -684,7 +812,7 @@ class KvCacheMcpAppServer:
             ids = [str(x).strip() for x in raw_ids if str(x).strip()] if isinstance(raw_ids, list) else None
             restored_ids = self.engine.transcript.restore_hidden_sessions(ids)
             self.engine.settings.hidden_session_ids = sorted(self.engine.transcript.hidden_sessions)
-            self.engine.settings.save(self.engine.settings_path)
+            self.engine.save_settings()
             self.engine.tick_once(force_all=True)
             return self._tool_result(
                 "restored",
@@ -706,13 +834,13 @@ class KvCacheMcpAppServer:
             if "auto_guard_tokens" in data:
                 val = int(data["auto_guard_tokens"])
                 self.engine.settings.auto_guard_tokens = max(1000, min(val, 2_000_000))
-            self.engine.settings.save(self.engine.settings_path)
+            self.engine.save_settings()
             state, _ = self.engine.tick_once(force_all=False)
             return self._tool_result("ok", {"ok": True, "settings": state["settings"], "guardian": state["guardian"]})
 
         if action == "reset_savings":
             self.engine.savings.reset(time.time(), self.engine.settings)
-            self.engine.settings.save(self.engine.settings_path)
+            self.engine.save_settings()
             state, _ = self.engine.tick_once(force_all=False)
             return self._tool_result("ok", {"ok": True, "savings": state["savings"]})
 
@@ -725,14 +853,26 @@ class KvCacheMcpAppServer:
             return self._tool_result("ok", {"ok": True, "keepalive": ka, "network": self.engine._latest_state.get("network", {})})
 
         if action == "keepalive_enable":
+            if not bool(data.get("confirm", False)):
+                return self._tool_result(
+                    "keepalive_enable requires explicit confirm=True.",
+                    {"ok": False, "error": "Thay đổi Registry HKLM yêu cầu confirm=True."},
+                    is_error=True,
+                )
             elevate = bool(data.get("elevate_uac", True))
-            res = apply_keepalive_15s(elevate_uac=elevate)
+            res = apply_keepalive_15s(elevate_uac=elevate, data_dir=self.engine.data_dir)
             self.engine.refresh_keepalive_cache()
             return self._tool_result("keepalive", res)
 
         if action == "keepalive_restore":
+            if not bool(data.get("confirm", False)):
+                return self._tool_result(
+                    "keepalive_restore requires explicit confirm=True.",
+                    {"ok": False, "error": "Khôi phục Registry HKLM yêu cầu confirm=True."},
+                    is_error=True,
+                )
             elevate = bool(data.get("elevate_uac", True))
-            res = restore_keepalive_default(elevate_uac=elevate)
+            res = restore_keepalive_default(elevate_uac=elevate, data_dir=self.engine.data_dir)
             self.engine.refresh_keepalive_cache()
             return self._tool_result("keepalive", res)
 
@@ -741,11 +881,16 @@ class KvCacheMcpAppServer:
             return self._tool_result("ok", {"ok": True, "customizations": custom})
 
         if action == "install_hooks":
+            if not isinstance(data.get("enabled", True), bool) or not isinstance(data.get("remove", False), bool):
+                return self._tool_result(
+                    "Invalid boolean parameter for install_hooks.",
+                    {"ok": False, "error": "Tham số install_hooks không hợp lệ."},
+                    is_error=True,
+                )
             res = install_or_toggle_hud_hooks(
                 enabled=bool(data.get("enabled", True)),
                 include_tool_guard=bool(data.get("include_tool_guard", True)),
                 remove=bool(data.get("remove", False)),
-                port=0 if self.engine.plugin_mode else self.engine.bound_port,
             )
             custom = self.engine.refresh_customizations()
             self.engine.tick_once(force_all=False)
@@ -756,6 +901,12 @@ class KvCacheMcpAppServer:
             ws_path = Path(raw_ws) if raw_ws else self.engine._resolve_active_workspace_path(self.engine._active_ledger())
             if ws_path is None or not ws_path.is_dir():
                 return self._tool_result("invalid_workspace", {"ok": False, "error": "Không xác định được thư mục workspace hợp lệ."})
+            if not self._is_within_workspaces(ws_path):
+                return self._tool_result(
+                    "workspace_out_of_bounds",
+                    {"ok": False, "error": "Từ chối ghi rule ngoài thư mục workspace đang hoạt động."},
+                    is_error=True,
+                )
             pname = str(data.get("project_name") or ws_path.name)
             if bool(data.get("preview_only", False)):
                 return self._tool_result(
@@ -805,14 +956,28 @@ class KvCacheMcpAppServer:
 
         return self._tool_result(f"Unknown control action: {action}", {"ok": False}, is_error=True)
 
-    def handle_jsonrpc(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        method = str(msg.get("method") or "")
+    def handle_jsonrpc(self, msg: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(msg, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+            }
+        method = msg.get("method")
+        has_id = "id" in msg
         req_id = msg.get("id")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
-        # Notifications have no id and expect no reply.
-        if req_id is None:
+        # True JSON-RPC 2.0 notifications omit the "id" member completely.
+        if not has_id:
             return None
+
+        if not isinstance(method, str) or not method:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: missing method"},
+            }
 
         try:
             if method == "initialize":
@@ -823,7 +988,7 @@ class KvCacheMcpAppServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "kv-cache-hud", "version": "3.1.0"},
+                    "serverInfo": {"name": "kv-cache-hud", "version": __version__},
                 }
             elif method == "ping":
                 result = {}
@@ -832,6 +997,8 @@ class KvCacheMcpAppServer:
             elif method == "tools/call":
                 tname = str(params.get("name") or "")
                 targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                if tname == "open_hud":
+                    self.last_ui_activity_ts = time.monotonic()
                 result = self.call_tool(tname, targs)
             elif method == "resources/list":
                 result = {"resources": self.list_resources()}
@@ -865,7 +1032,14 @@ async def run_stdio_server(
         enable_os_toast=enable_os_toast,
     )
     server = KvCacheMcpAppServer(engine=engine, app_html_path=app_html_path)
-    bg_task = asyncio.create_task(engine.loop())
+
+    def _adaptive_interval(has_urgent: bool) -> float:
+        ui_active = (time.monotonic() - server.last_ui_activity_ts) <= 15.0
+        if has_urgent:
+            return 0.25 if ui_active else 0.75
+        return 0.8 if ui_active else 3.0
+
+    bg_task = asyncio.create_task(engine.loop(get_interval_s=_adaptive_interval))
 
     loop = asyncio.get_running_loop()
     in_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
@@ -885,7 +1059,24 @@ async def run_stdio_server(
     reader_thread = threading.Thread(target=_stdin_reader, daemon=True)
     reader_thread.start()
 
-    out_buf = sys.stdout.buffer
+    # Guard stdout against accidental print() writes that would corrupt the JSON-RPC stdio stream.
+    orig_stdout = sys.stdout
+    out_buf = orig_stdout.buffer
+    sys.stdout = sys.stderr
+    write_lock = asyncio.Lock()
+    in_flight: set[asyncio.Task[None]] = set()
+
+    async def _write_json(obj: Dict[str, Any]) -> None:
+        raw = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        async with write_lock:
+            out_buf.write(raw)
+            out_buf.flush()
+
+    async def _dispatch(msg: Any) -> None:
+        reply = await asyncio.to_thread(server.handle_jsonrpc, msg)
+        if reply is not None:
+            await _write_json(reply)
+
     try:
         while True:
             raw_line = await in_queue.get()
@@ -897,21 +1088,22 @@ async def run_stdio_server(
             try:
                 msg = json.loads(text)
             except json.JSONDecodeError:
-                err = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": "Parse error"},
-                }
-                out_buf.write((json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
-                out_buf.flush()
+                await _write_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": "Parse error"},
+                    }
+                )
                 continue
 
-            if isinstance(msg, dict):
-                reply = await asyncio.to_thread(server.handle_jsonrpc, msg)
-                if reply is not None:
-                    out_buf.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
-                    out_buf.flush()
+            task = asyncio.create_task(_dispatch(msg))
+            in_flight.add(task)
+            task.add_done_callback(in_flight.discard)
+        if in_flight:
+            await asyncio.gather(*list(in_flight), return_exceptions=True)
     finally:
+        sys.stdout = orig_stdout
         engine.stop()
         bg_task.cancel()
         try:

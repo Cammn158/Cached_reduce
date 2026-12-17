@@ -117,7 +117,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                         "transcriptPath": str(transcript),
                         "invocationNum": 1,
                     },
-                    port=0,
                     data_dir=data_dir,
                 )
                 self.assertNotEqual(out.get("terminationBehavior"), "terminate")
@@ -162,7 +161,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "transcriptPath": str(transcript),
                     "invocationNum": 1,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(out_bypass, {})
@@ -200,7 +198,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "modelName": "Gemini 4 Neon",
                     "invocationNum": 1,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(r1.get("terminationBehavior"), "")
@@ -232,7 +229,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "modelName": "Gemini 4 Neon",
                     "invocationNum": 2,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(r2, {})
@@ -247,7 +243,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "modelName": "claude-sonnet-4",
                     "invocationNum": 2,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(r_secret.get("terminationBehavior"), "terminate")
@@ -277,7 +272,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             # First call hard-blocks.
             first = process_antigravity_pre_invocation(
                 {"conversationId": "conv-cb", "lastUserInput": "sửa lỗi A", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(first.get("terminationBehavior"), "terminate")
@@ -291,7 +285,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             # Second call with same (conv_id, touch_ts) and NO transcriptPath MUST NOT terminate again.
             second = process_antigravity_pre_invocation(
                 {"conversationId": "conv-cb", "lastUserInput": "sửa lỗi B", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertNotEqual(second.get("terminationBehavior"), "terminate")
@@ -300,7 +293,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             # Third call degrades silently.
             third = process_antigravity_pre_invocation(
                 {"conversationId": "conv-cb", "lastUserInput": "sửa lỗi C", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(third, {})
@@ -344,7 +336,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             )
             rearmed = process_antigravity_pre_invocation(
                 {"conversationId": "conv-cb-unlock", "lastUserInput": "chạy tiếp", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(rearmed.get("terminationBehavior"), "terminate")
@@ -385,7 +376,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             # 1. Triggers once on /swarm even when TTL is warm.
             blocked = process_antigravity_pre_invocation(
                 {"conversationId": "conv-heavy-warm", "lastUserInput": "/swarm build feature X", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(blocked.get("terminationBehavior"), "terminate")
@@ -394,7 +384,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             # 2. Same call immediately repeated -> circuit breaker prevents loop.
             retry = process_antigravity_pre_invocation(
                 {"conversationId": "conv-heavy-warm", "lastUserInput": "/swarm build feature X", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertNotEqual(retry.get("terminationBehavior"), "terminate")
@@ -418,7 +407,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             )
             go_res = process_antigravity_pre_invocation(
                 {"conversationId": "conv-go", "lastUserInput": "!go /swarm build feature X", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertNotEqual(go_res.get("terminationBehavior"), "terminate")
@@ -426,7 +414,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             # 4. Already active Swarm coordinator never re-triggers Pre-Swarm Hygiene Gate.
             coord_res = process_antigravity_pre_invocation(
                 {"conversationId": "conv-active-coord", "lastUserInput": "/swarm status check", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertNotEqual(coord_res.get("terminationBehavior"), "terminate")
@@ -468,7 +455,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             # 1. Cold-Cache Guard NEVER terminates worker.
             pre = process_antigravity_pre_invocation(
                 {"conversationId": "conv-worker", "lastUserInput": "Run assigned task", "modelName": "Gemini 4 Hydrogen"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertNotEqual(pre.get("terminationBehavior"), "terminate")
@@ -774,7 +760,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             # P0-1: Idle coordinator with historical has_swarm_tools=True MUST re-engage Cold-Cache Guard.
             blocked = process_antigravity_pre_invocation(
                 {"conversationId": "coord-idle", "lastUserInput": "làm tiếp task mới", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(blocked.get("terminationBehavior"), "terminate")
@@ -879,7 +864,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "invocationNum": "bad",
                     "nestingDepth": "nope",
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(out_pre, {})
@@ -921,7 +905,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             # Initial evaluation records prompt hash while warm.
             process_antigravity_pre_invocation(
                 {"conversationId": "c-giant", "lastUserInput": "analyze huge dump", "modelName": "G4"},
-                port=0,
                 data_dir=data_dir,
             )
             # Now TTL expires during huge tool output; same prompt + truncated tail -> NOT terminated.
@@ -941,7 +924,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "transcriptPath": str(giant),
                     "invocationNum": 1,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertNotEqual(out_giant.get("terminationBehavior"), "terminate")
@@ -971,7 +953,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "transcriptPath": str(benign_tr),
                     "invocationNum": 1,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(out_benign.get("terminationBehavior"), "terminate")
@@ -1001,7 +982,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "transcriptPath": str(wakeup_tr),
                     "invocationNum": 1,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertNotEqual(out_wake.get("terminationBehavior"), "terminate")
@@ -1026,7 +1006,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             )
             process_antigravity_pre_invocation(
                 {"conversationId": "c-lag", "lastUserInput": "first prompt", "modelName": "G4"},
-                port=0,
                 data_dir=data_dir,
             )
             write_hud_snapshot(
@@ -1046,7 +1025,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "transcriptPath": str(lag_tr),
                     "invocationNum": 1,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertNotEqual(out_same.get("terminationBehavior"), "terminate")
@@ -1060,7 +1038,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "transcriptPath": str(lag_tr),
                     "invocationNum": 1,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(out_new.get("terminationBehavior"), "terminate")
@@ -1228,7 +1205,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
             )
             process_antigravity_pre_invocation(
                 {"conversationId": "c-hyg", "lastUserInput": "/swarm run workers", "modelName": "G4"},
-                port=0,
                 data_dir=data_dir,
             )
 
@@ -1252,7 +1228,6 @@ class TestV3SwarmAndLongThinkingShield(unittest.TestCase):
                     "modelName": "claude-sonnet-4",
                     "invocationNum": 2,
                 },
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(blk.get("terminationBehavior"), "terminate")

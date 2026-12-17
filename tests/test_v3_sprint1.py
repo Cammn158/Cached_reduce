@@ -160,7 +160,6 @@ class TestKenShieldSprint1(unittest.TestCase):
             )
             process_antigravity_pre_invocation(
                 {"conversationId": "c-cap", "lastUserInput": "Refactor module A", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
 
@@ -183,7 +182,6 @@ class TestKenShieldSprint1(unittest.TestCase):
             process_antigravity_stop({"conversationId": "c-cap", "terminationReason": "NO_TOOL_CALL"}, data_dir=data_dir)
             process_antigravity_pre_invocation(
                 {"conversationId": "c-cap", "lastUserInput": "Second turn", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             write_hud_snapshot(
@@ -227,7 +225,9 @@ class TestKenShieldSprint1(unittest.TestCase):
 
             scan = scan_customizations(workspace_path=ws, config_dir=cfg, antigravity_dir=agy)
             tax = scan["shadow_tax"]
-            self.assertGreater(tax["mcp_schema_tokens"], 1500)
+            # Lazy MCP JSON schemas stay on disk; only compact tool-name listings count as per-turn overhead.
+            self.assertGreater(tax["mcp_lazy_disk_tokens"], 1500)
+            self.assertLess(tax["mcp_schema_tokens"], 300)
             self.assertGreater(tax["always_on_rules_tokens"], 1200)
             self.assertEqual(tax["total_shadow_tax_tokens"], tax["always_on_rules_tokens"] + tax["skill_meta_tokens"] + tax["mcp_schema_tokens"])
             codes = {f["code"] for f in tax["findings"]}
@@ -245,7 +245,6 @@ class TestKenShieldSprint1(unittest.TestCase):
             # PreInvocation runs before snapshot has total_fresh_input (baseline unknown).
             process_antigravity_pre_invocation(
                 {"conversationId": "c-hist", "lastUserInput": "Continue work", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             now = time.time()
@@ -280,7 +279,6 @@ class TestKenShieldSprint1(unittest.TestCase):
             # Goal slash command at end/newline of prompt.
             process_antigravity_pre_invocation(
                 {"conversationId": "c-goal", "lastUserInput": "Triển khai toàn bộ tính năng\n/goal ", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
 
@@ -318,7 +316,6 @@ class TestKenShieldSprint1(unittest.TestCase):
             pf.save_config({"task_max_tool_calls": 5, "task_max_fresh_tokens": 50_000})
             process_antigravity_pre_invocation(
                 {"conversationId": "c-goal", "lastUserInput": "Kiểm tra file src/goal/app.py", "modelName": "Gemini 4 Neon"},
-                port=0,
                 data_dir=data_dir,
             )
             for i in range(5):
@@ -376,7 +373,6 @@ class TestKenShieldSprint1(unittest.TestCase):
                     "workspacePaths": ["d:/work/ProjB"],
                     "modelName": "Gemini 4 Neon",
                 },
-                port=0,
                 data_dir=data_dir,
             )
             state, _ = engine.tick_once(force_all=True)
@@ -393,7 +389,6 @@ class TestKenShieldSprint1(unittest.TestCase):
             fake_key = "sk-" + "ant-api03-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
             pre_inv = process_antigravity_pre_invocation(
                 {"conversationId": "c-off", "lastUserInput": f"Use {fake_key}", "modelName": "claude-sonnet"},
-                port=0,
                 data_dir=data_dir,
             )
             self.assertEqual(pre_inv, {})
@@ -406,12 +401,17 @@ class TestKenShieldSprint1(unittest.TestCase):
 
     def test_install_plugin_generates_kenshield_defender_v3_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            dest = Path(td) / "kv-cache-hud"
-            out_dir = install_plugin(target_dir=dest, skip_ui_build=True)
+            root = Path(td)
+            fake_html = root / "app.html"
+            fake_html.write_text("<!doctype html><html><body>OK</body></html>", encoding="utf-8")
+            dest = root / "kv-cache-hud"
+            out_dir = install_plugin(target_dir=dest, app_html_path=fake_html)
             pjson = json.loads((out_dir / "plugin.json").read_text(encoding="utf-8"))
             self.assertEqual(pjson["name"], "kv-cache-hud")
             self.assertEqual(pjson["displayName"], "KenShield Defender")
             self.assertEqual(pjson["version"], "3.1.0")
+            self.assertEqual(pjson.get("logo"), "assets/logo.png")
+            self.assertTrue((out_dir / "assets" / "logo.png").is_file())
             rules_path = out_dir / "rules" / "AGENTS.md"
             self.assertTrue(rules_path.is_file())
             self.assertLessEqual(len(rules_path.read_text(encoding="utf-8")) // 4, 220)

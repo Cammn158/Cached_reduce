@@ -4,21 +4,33 @@ from typing import Any, Dict, List, Optional
 
 from .transcript_watcher import SessionLedger
 
-LIGHT_TOOLS = {"run_command", "read_file", "view_file", "grep_search", "find_by_name"}
+LIGHT_TOOLS = {
+    "run_command",
+    "read_file",
+    "view_file",
+    "grep_search",
+    "find_by_name",
+    "code_outline",
+    "read_symbol",
+    "graph_map",
+    "graph_impact",
+    "get_cache_health",
+    "open_hud",
+}
 EDIT_TOOLS = {"edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
 
 
 def classify_model_tier(model_name: str) -> str:
-    low = (model_name or "").lower()
+    low = (model_name or "").lower().strip()
     if not low or low == "unknown":
         return "UNKNOWN"
-    if any(k in low for k in ("carbon", "argon", "opus", "ultra", "xhigh")):
+    if any(k in low for k in ("carbon", "argon", "opus", "ultra")):
         return "HEAVY"
     if any(k in low for k in ("neon", "sonnet", "pro")):
         return "MID"
     if any(k in low for k in ("hydrogen", "flash", "haiku", "mini", "lite")):
         return "LIGHT"
-    return "MID"
+    return "UNKNOWN"
 
 
 def build_model_efficiency_stats(sessions: Dict[str, SessionLedger]) -> List[Dict[str, Any]]:
@@ -124,11 +136,11 @@ def evaluate_tier_advice(
         else:
             break
 
-    # Heuristic 2: Repeated edits/runs on the same target (possible stuck loop on light/mid model)
-    recent_targets = [a.get("target") for a in recent_actions if a.get("target")]
-    repeated_same_target = (
-        len(recent_targets) >= 3 and len(set(recent_targets[-3:])) == 1 and any(a.get("tool") in EDIT_TOOLS for a in recent_actions[-4:])
-    )
+    # Heuristic 2: Repeated edits on the same target (avoids false positives on read -> edit -> read)
+    recent_edits = [a for a in recent_actions if a.get("tool") in EDIT_TOOLS and a.get("target")]
+    recent_edit_targets = [a.get("target") for a in recent_edits]
+    repeated_same_target = len(recent_edit_targets) >= 3 and len(set(recent_edit_targets[-3:])) == 1
+    recent_targets = recent_edit_targets
 
     total_prompt = active_ledger.total_cache_read + active_ledger.total_fresh_input
     cache_pct = (active_ledger.total_cache_read / total_prompt * 100.0) if total_prompt > 0 else 0.0

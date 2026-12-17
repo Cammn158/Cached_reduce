@@ -5,9 +5,11 @@ import json
 import shutil
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from typing import Any, Dict
 
+from kv_cache_hud import __version__
 from kv_cache_hud.config import project_root_dir
 from kv_cache_hud.customization_scanner import default_gemini_config_dir, resolve_console_python
 
@@ -86,24 +88,43 @@ Consumer-first Context Diet, Anti-Burn & KV Cache Defense Suite for Antigravity.
 """
 
 
-def _build_plugin_json() -> Dict[str, Any]:
-    return {
+def _validate_ui_package_version(root: Path) -> str:
+    pkg_json = root / "ui_mcp" / "package.json"
+    if not pkg_json.is_file():
+        return __version__
+    try:
+        parsed = json.loads(pkg_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Failed to read {pkg_json}: {exc}") from exc
+    ui_version = str(parsed.get("version") or "").strip()
+    if ui_version != __version__:
+        raise ValueError(
+            f"Version mismatch: kv_cache_hud.__version__={__version__!r} "
+            f"!= ui_mcp/package.json version={ui_version!r}"
+        )
+    return ui_version
+
+
+def _build_plugin_json(has_logo: bool = True) -> Dict[str, Any]:
+    manifest: Dict[str, Any] = {
         "name": PLUGIN_NAME,
         "displayName": "KenShield Defender",
-        "version": "3.1.0",
+        "version": __version__,
         "description": (
             "Consumer-first Anti-Burn & Context Diet OS for Antigravity: 0-LLM Code Graph "
             "(graph_map/graph_impact), Terminal Output Diet, Duplicate-Read Interceptor, "
             "Task Spend Cap, Shadow Tax Auditor, Cold-Cache Guard, Doom-Loop Breaker, "
             "Systematic Debugging Lite, and 1-click Smart Handoff."
         ),
-        "logo": "assets/logo.png",
         "suggestedPrompts": [
             "Mở KenShield Defender để theo dõi KV Cache, TTL 5 phút và thuế nền Shadow Tax",
             "Kiểm tra sức khỏe ngữ cảnh, Shadow Tax MCP/rules và các bước gây bloat",
             "Tạo Smart Handoff (kèm git diff & checklist) để cắt lỗ sang phiên mới",
         ],
     }
+    if has_logo:
+        manifest["logo"] = "assets/logo.png"
+    return manifest
 
 
 def _build_mcp_config(py_exe: str) -> Dict[str, Any]:
@@ -130,14 +151,22 @@ def _build_mcp_config(py_exe: str) -> Dict[str, Any]:
     }
 
 
-def _build_hooks_json(py_exe: str) -> Dict[str, Any]:
+def _build_hooks_json(py_exe: str, plugin_root: Path | None = None) -> Dict[str, Any]:
+    fallback_root = str(plugin_root.resolve()) if plugin_root is not None else ""
+    fallback_src = str((plugin_root.resolve() / "src")) if plugin_root is not None else ""
+
     def _cmd(event: str) -> str:
         if sys.platform == "win32":
+            py_path = f"%PLUGIN_ROOT%\\src;{fallback_src};.\\src" if fallback_src else "%PLUGIN_ROOT%\\src;.\\src"
             return (
-                f'set "PYTHONPATH=.\\src" && set "PYTHONUTF8=1" && '
-                f'"{py_exe}" -m kv_cache_hud.hook_gate --event {event} --port 0'
+                f'set "PYTHONPATH={py_path}" && set "PYTHONUTF8=1" && '
+                f'"{py_exe}" -m kv_cache_hud.hook_gate --event {event} --data-dir "%PLUGIN_DATA%"'
             )
-        return f'PYTHONPATH=./src PYTHONUTF8=1 "{py_exe}" -m kv_cache_hud.hook_gate --event {event} --port 0'
+        root_expr = f"${{PLUGIN_ROOT:-{fallback_root}}}/src:./src" if fallback_root else "${PLUGIN_ROOT:-.}/src:./src"
+        return (
+            f'PYTHONPATH="{root_expr}" PYTHONUTF8=1 '
+            f'"{py_exe}" -m kv_cache_hud.hook_gate --event {event} --data-dir "${{PLUGIN_DATA:-}}"'
+        )
 
     return {
         "kv-cache-hud-guard": {
@@ -198,26 +227,59 @@ def _build_hooks_json(py_exe: str) -> Dict[str, Any]:
     }
 
 
-def build_ui_bundle(root: Path) -> Path:
+def _deps_are_stale(ui_dir: Path) -> bool:
+    node_modules = ui_dir / "node_modules"
+    if not node_modules.is_dir():
+        return True
+    lockfile = ui_dir / "package-lock.json"
+    installed_lock = node_modules / ".package-lock.json"
+    if lockfile.is_file():
+        if not installed_lock.is_file():
+            return True
+        try:
+            return lockfile.stat().st_mtime > installed_lock.stat().st_mtime
+        except OSError:
+            return True
+    return False
+
+
+def build_ui_bundle(root: Path, force_ci: bool = False) -> Path:
     ui_dir = root / "ui_mcp"
     out_html = ui_dir / "dist" / "app.html"
+    if not (ui_dir / "package.json").is_file():
+        raise FileNotFoundError(f"Missing ui_mcp/package.json at {ui_dir}")
     npm_exe = shutil.which("npm.cmd") or shutil.which("npm")
-    if npm_exe and (ui_dir / "package.json").is_file():
-        if not (ui_dir / "node_modules").exists():
-            install_cmd = "ci" if (ui_dir / "package-lock.json").is_file() else "install"
-            subprocess.run([npm_exe, install_cmd], cwd=str(ui_dir), check=True)
-        subprocess.run([npm_exe, "run", "build"], cwd=str(ui_dir), check=True)
+    if not npm_exe:
+        raise FileNotFoundError(
+            "npm was not found on PATH; cannot build ui_mcp/dist/app.html. "
+            "Install Node.js/npm or pass --skip-ui-build explicitly to reuse an existing bundle."
+        )
+    if force_ci or _deps_are_stale(ui_dir):
+        install_cmd = "ci" if (ui_dir / "package-lock.json").is_file() else "install"
+        subprocess.run([npm_exe, install_cmd], cwd=str(ui_dir), check=True)
+    subprocess.run([npm_exe, "run", "build"], cwd=str(ui_dir), check=True)
     if not out_html.is_file():
         raise FileNotFoundError(f"Missing bundled MCP App HTML at {out_html}")
     return out_html
 
 
-def install_plugin(target_dir: Path | None = None, skip_ui_build: bool = False) -> Path:
+def install_plugin(
+    target_dir: Path | None = None,
+    skip_ui_build: bool = False,
+    app_html_path: Path | None = None,
+    force_npm_ci: bool = False,
+) -> Path:
     root = project_root_dir()
+    _validate_ui_package_version(root)
     dest = target_dir or (default_gemini_config_dir() / "plugins" / PLUGIN_NAME)
     py_exe = resolve_console_python()
 
-    app_html = (root / "ui_mcp" / "dist" / "app.html") if skip_ui_build else build_ui_bundle(root)
+    if app_html_path is not None:
+        app_html = Path(app_html_path)
+    elif skip_ui_build:
+        app_html = root / "ui_mcp" / "dist" / "app.html"
+    else:
+        app_html = build_ui_bundle(root, force_ci=force_npm_ci)
     if not app_html.is_file():
         raise FileNotFoundError(f"Bundled UI not found: {app_html}")
 
@@ -247,12 +309,19 @@ def install_plugin(target_dir: Path | None = None, skip_ui_build: bool = False) 
     )
 
     shutil.copy2(app_html, dest / "ui" / "app.html")
-    logo_src = root / "static" / "hud_logo.png"
-    if logo_src.is_file():
+    logo_src = root / "assets" / "hud_logo.png"
+    has_logo = logo_src.is_file()
+    if has_logo:
         shutil.copy2(logo_src, dest / "assets" / "logo.png")
+    else:
+        warnings.warn(
+            f"Plugin logo not found at {logo_src}; omitting 'logo' field from plugin.json.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     (dest / "plugin.json").write_text(
-        json.dumps(_build_plugin_json(), ensure_ascii=False, indent=2) + "\n",
+        json.dumps(_build_plugin_json(has_logo=has_logo), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (dest / "mcp_config.json").write_text(
@@ -260,7 +329,7 @@ def install_plugin(target_dir: Path | None = None, skip_ui_build: bool = False) 
         encoding="utf-8",
     )
     (dest / "hooks.json").write_text(
-        json.dumps(_build_hooks_json(py_exe), ensure_ascii=False, indent=2) + "\n",
+        json.dumps(_build_hooks_json(py_exe, plugin_root=dest), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (dest / "skills" / "kv-cache-ops" / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
@@ -274,10 +343,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Build and install KV Cache HUD as an Antigravity plugin")
     parser.add_argument("--target-dir", type=str, default="", help="Override plugin install directory")
     parser.add_argument("--skip-ui-build", action="store_true", help="Reuse existing ui_mcp/dist/app.html")
+    parser.add_argument("--force-npm-ci", action="store_true", help="Re-run npm ci before building UI")
     args = parser.parse_args()
 
     target = Path(args.target_dir) if args.target_dir else None
-    installed = install_plugin(target_dir=target, skip_ui_build=args.skip_ui_build)
+    installed = install_plugin(
+        target_dir=target,
+        skip_ui_build=args.skip_ui_build,
+        force_npm_ci=args.force_npm_ci,
+    )
     print(f"Installed Antigravity plugin at: {installed}")
 
 

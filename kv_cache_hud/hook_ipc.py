@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import json
 import os
 import random
+import re
 import sys
 import time
 import uuid
@@ -12,6 +14,11 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .config import default_antigravity_dir, project_root_dir
+
+_CMD_FILTER_WRAP_B64_RE = re.compile(
+    r"kv_cache_hud\.cmd_filter\b.*?--cmd-b64\s+['\"]?([A-Za-z0-9+/=]+)['\"]?",
+    re.IGNORECASE,
+)
 
 if sys.platform == "win32":
     import msvcrt
@@ -37,6 +44,12 @@ _CODE_EXTENSIONS = {
     ".py", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".ino",
     ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
     ".go", ".rs", ".java", ".cs", ".kt", ".swift",
+}
+_BINARY_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".pdf",
+    ".mp4", ".mp3", ".wav", ".ogg", ".webm",
+    ".exe", ".dll", ".so", ".dylib", ".zip", ".gz", ".tar", ".7z",
+    ".sqlite", ".db", ".pyc", ".pyd", ".wasm",
 }
 
 
@@ -87,11 +100,7 @@ def _conv_shard_path(data_dir: Path, kind: str, conv_id: str) -> Path:
 
 
 @contextlib.contextmanager
-def _conv_lock(data_dir: Path, kind: str, conv_id: str, timeout_s: float = 0.35) -> Iterator[None]:
-    if not conv_id:
-        yield
-        return
-    lock_path = _conv_shard_path(data_dir, kind, conv_id).with_suffix(".lock")
+def _file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[None]:
     fh = None
     locked = False
     try:
@@ -114,7 +123,7 @@ def _conv_lock(data_dir: Path, kind: str, conv_id: str, timeout_s: float = 0.35)
             except OSError:
                 if time.monotonic() >= deadline:
                     break
-                time.sleep(0.008)
+                time.sleep(0.006)
     except OSError:
         fh = None
     try:
@@ -136,8 +145,28 @@ def _conv_lock(data_dir: Path, kind: str, conv_id: str, timeout_s: float = 0.35)
                 pass
 
 
+@contextlib.contextmanager
+def _conv_lock(data_dir: Path, kind: str, conv_id: str, timeout_s: float = 0.5) -> Iterator[None]:
+    if not conv_id:
+        yield
+        return
+    lock_path = _conv_shard_path(data_dir, kind, conv_id).with_suffix(".lock")
+    with _file_lock(lock_path, timeout_s=timeout_s):
+        yield
+
+
 def _prune_conv_shards(shard_dir: Path, kind: str) -> None:
+    now = time.time()
     try:
+        # Clean orphaned .tmp and stale .lock files (>600s old) left by crashed workers.
+        for orphan_pat in (f"{kind}_*.tmp", f"{kind}_*.lock"):
+            for fp in shard_dir.glob(orphan_pat):
+                try:
+                    if (now - fp.stat().st_mtime) > 600.0:
+                        fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         files = list(shard_dir.glob(f"{kind}_*.json"))
         if len(files) <= _SHARD_PRUNE_TRIGGER:
             return
@@ -151,6 +180,12 @@ def _prune_conv_shards(shard_dir: Path, kind: str) -> None:
         for _, old_path in dated[_SHARD_PRUNE_KEEP:]:
             try:
                 old_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            lock_pair = old_path.with_suffix(".lock")
+            try:
+                if lock_pair.exists() and (now - lock_pair.stat().st_mtime) > 30.0:
+                    lock_pair.unlink(missing_ok=True)
             except OSError:
                 pass
     except OSError:
@@ -188,19 +223,13 @@ def compute_prompt_hash(prompt_text: str) -> str:
     return hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:16]
 
 
-def check_cold_cache_circuit_breaker(
-    data_dir: Path,
-    conv_id: str,
+def _can_trip_cold_cache_breaker(
+    entry: Dict[str, Any],
     touch_ts: float,
     user_step_idx: int,
     prompt_hash: str,
-    now: Optional[float] = None,
+    ts: float,
 ) -> bool:
-    """Return True if a hard block is allowed; False if the circuit breaker is already tripped."""
-    if not conv_id:
-        return False
-    ts = now if now is not None else time.time()
-    entry = _read_conv_entry(data_dir, "cold_cache", COLD_CACHE_STATE_FILENAME, conv_id)
     if not entry:
         return True
 
@@ -240,7 +269,26 @@ def check_cold_cache_circuit_breaker(
     return True
 
 
-def record_cold_cache_block(
+def check_cold_cache_circuit_breaker(
+    data_dir: Path,
+    conv_id: str,
+    touch_ts: float,
+    user_step_idx: int,
+    prompt_hash: str,
+    now: Optional[float] = None,
+    shard_kind: str = "cold_cache",
+) -> bool:
+    """Return True if a hard block is allowed; False if the circuit breaker is already tripped."""
+    if not conv_id:
+        return False
+    ts = now if now is not None else time.time()
+    legacy_file = COLD_CACHE_STATE_FILENAME if shard_kind == "cold_cache" else f"{shard_kind}_state.json"
+    with _conv_lock(data_dir, shard_kind, conv_id):
+        entry = _read_conv_entry(data_dir, shard_kind, legacy_file, conv_id)
+        return _can_trip_cold_cache_breaker(entry, touch_ts, user_step_idx, prompt_hash, ts)
+
+
+def try_trip_cold_cache_circuit_breaker(
     data_dir: Path,
     conv_id: str,
     touch_ts: float,
@@ -248,12 +296,17 @@ def record_cold_cache_block(
     prompt_hash: str,
     kind: str = "cold_cache",
     now: Optional[float] = None,
-) -> None:
+    shard_kind: str = "cold_cache",
+) -> bool:
+    """Atomically check circuit breaker and record a block if allowed. Returns True if caller owns the block."""
     if not conv_id:
-        return
+        return False
     ts = now if now is not None else time.time()
-    with _conv_lock(data_dir, "cold_cache", conv_id):
-        entry = _read_conv_entry(data_dir, "cold_cache", COLD_CACHE_STATE_FILENAME, conv_id)
+    legacy_file = COLD_CACHE_STATE_FILENAME if shard_kind == "cold_cache" else f"{shard_kind}_state.json"
+    with _conv_lock(data_dir, shard_kind, conv_id):
+        entry = _read_conv_entry(data_dir, shard_kind, legacy_file, conv_id)
+        if not _can_trip_cold_cache_breaker(entry, touch_ts, user_step_idx, prompt_hash, ts):
+            return False
         entry.update(
             {
                 "blocked_touch_ts": round(float(touch_ts or 0.0), 3),
@@ -264,7 +317,37 @@ def record_cold_cache_block(
                 "updated_ts": ts,
             }
         )
-        _write_conv_entry(data_dir, "cold_cache", conv_id, entry)
+        _write_conv_entry(data_dir, shard_kind, conv_id, entry)
+        return True
+
+
+def record_cold_cache_block(
+    data_dir: Path,
+    conv_id: str,
+    touch_ts: float,
+    user_step_idx: int,
+    prompt_hash: str,
+    kind: str = "cold_cache",
+    now: Optional[float] = None,
+    shard_kind: str = "cold_cache",
+) -> None:
+    if not conv_id:
+        return
+    ts = now if now is not None else time.time()
+    legacy_file = COLD_CACHE_STATE_FILENAME if shard_kind == "cold_cache" else f"{shard_kind}_state.json"
+    with _conv_lock(data_dir, shard_kind, conv_id):
+        entry = _read_conv_entry(data_dir, shard_kind, legacy_file, conv_id)
+        entry.update(
+            {
+                "blocked_touch_ts": round(float(touch_ts or 0.0), 3),
+                "blocked_user_step_idx": int(user_step_idx or 0),
+                "blocked_prompt_hash": str(prompt_hash or ""),
+                "blocked_kind": str(kind or "cold_cache"),
+                "blocked_at": ts,
+                "updated_ts": ts,
+            }
+        )
+        _write_conv_entry(data_dir, shard_kind, conv_id, entry)
 
 
 def record_dlp_block(
@@ -293,22 +376,23 @@ def mark_cold_cache_warned(
     if not conv_id:
         return False
     ts = now if now is not None else time.time()
-    entry = _read_conv_entry(data_dir, "cold_cache", COLD_CACHE_STATE_FILENAME, conv_id)
+    with _conv_lock(data_dir, "cold_cache", conv_id):
+        entry = _read_conv_entry(data_dir, "cold_cache", COLD_CACHE_STATE_FILENAME, conv_id)
 
-    t_ts = round(float(touch_ts or 0.0), 3)
-    u_idx = int(user_step_idx or 0)
-    prev_warn_ts = float(entry.get("warned_touch_ts", 0.0))
-    prev_warn_step = int(entry.get("warned_user_step_idx", 0))
-    if t_ts > 0.0 and prev_warn_ts > 0.0 and abs(t_ts - prev_warn_ts) <= 0.01:
-        return False
-    if t_ts <= 0.0 and u_idx > 0 and prev_warn_step == u_idx:
-        return False
+        t_ts = round(float(touch_ts or 0.0), 3)
+        u_idx = int(user_step_idx or 0)
+        prev_warn_ts = float(entry.get("warned_touch_ts", 0.0))
+        prev_warn_step = int(entry.get("warned_user_step_idx", 0))
+        if t_ts > 0.0 and prev_warn_ts > 0.0 and abs(t_ts - prev_warn_ts) <= 0.01:
+            return False
+        if t_ts <= 0.0 and u_idx > 0 and prev_warn_step == u_idx:
+            return False
 
-    entry["warned_touch_ts"] = t_ts
-    entry["warned_user_step_idx"] = u_idx
-    entry["updated_ts"] = ts
-    _write_conv_entry(data_dir, "cold_cache", conv_id, entry)
-    return True
+        entry["warned_touch_ts"] = t_ts
+        entry["warned_user_step_idx"] = u_idx
+        entry["updated_ts"] = ts
+        _write_conv_entry(data_dir, "cold_cache", conv_id, entry)
+        return True
 
 
 def record_terminal_hook_stop(
@@ -363,27 +447,28 @@ def mark_pre_invocation_evaluated(
     if not conv_id:
         return True
     ts = now if now is not None else time.time()
-    entry = _read_conv_entry(data_dir, "cold_cache", COLD_CACHE_STATE_FILENAME, conv_id)
+    with _conv_lock(data_dir, "cold_cache", conv_id):
+        entry = _read_conv_entry(data_dir, "cold_cache", COLD_CACHE_STATE_FILENAME, conv_id)
 
-    p_hash = str(prompt_hash or "")
-    u_idx = int(user_step_idx or 0)
-    turn_closed = bool(entry.get("eval_turn_closed", False))
-    prev_hash = str(entry.get("eval_prompt_hash", ""))
-    prev_step = int(entry.get("eval_user_step_idx", 0))
+        p_hash = str(prompt_hash or "")
+        u_idx = int(user_step_idx or 0)
+        turn_closed = bool(entry.get("eval_turn_closed", False))
+        prev_hash = str(entry.get("eval_prompt_hash", ""))
+        prev_step = int(entry.get("eval_user_step_idx", 0))
 
-    if not turn_closed:
-        if u_idx > 0 and prev_step > 0:
-            if u_idx == prev_step and p_hash == prev_hash:
+        if not turn_closed:
+            if u_idx > 0 and prev_step > 0:
+                if u_idx == prev_step and p_hash == prev_hash:
+                    return False
+            elif p_hash and p_hash == prev_hash:
                 return False
-        elif p_hash and p_hash == prev_hash:
-            return False
 
-    entry["eval_prompt_hash"] = p_hash
-    entry["eval_user_step_idx"] = u_idx
-    entry["eval_turn_closed"] = False
-    entry["updated_ts"] = ts
-    _write_conv_entry(data_dir, "cold_cache", conv_id, entry)
-    return True
+        entry["eval_prompt_hash"] = p_hash
+        entry["eval_user_step_idx"] = u_idx
+        entry["eval_turn_closed"] = False
+        entry["updated_ts"] = ts
+        _write_conv_entry(data_dir, "cold_cache", conv_id, entry)
+        return True
 
 
 def mark_pre_invocation_turn_closed(
@@ -394,19 +479,36 @@ def mark_pre_invocation_turn_closed(
     if not conv_id:
         return
     ts = now if now is not None else time.time()
-    entry = _read_conv_entry(data_dir, "cold_cache", COLD_CACHE_STATE_FILENAME, conv_id)
-    if not entry:
-        return
-    entry["eval_turn_closed"] = True
-    entry["updated_ts"] = ts
-    _write_conv_entry(data_dir, "cold_cache", conv_id, entry)
+    with _conv_lock(data_dir, "cold_cache", conv_id):
+        entry = _read_conv_entry(data_dir, "cold_cache", COLD_CACHE_STATE_FILENAME, conv_id)
+        if not entry:
+            return
+        entry["eval_turn_closed"] = True
+        entry["updated_ts"] = ts
+        _write_conv_entry(data_dir, "cold_cache", conv_id, entry)
+
+
+def _unwrap_cmd_filter_command(raw_cmd: str) -> str:
+    m = _CMD_FILTER_WRAP_B64_RE.search(raw_cmd or "")
+    if not m:
+        return raw_cmd
+    try:
+        decoded = base64.b64decode(m.group(1).encode("ascii")).decode("utf-8", errors="replace")
+        return decoded if decoded.strip() else raw_cmd
+    except Exception:
+        return raw_cmd
 
 
 def normalize_tool_signature(tool_name: str, args: Dict[str, Any]) -> str:
     low = (tool_name or "").strip().lower()
     if low == "run_command":
-        cmd = " ".join(str(args.get("CommandLine") or args.get("command") or "").split())
-        return f"run_command:{cmd[:96]}"
+        raw_cmd = str(args.get("CommandLine") or args.get("command") or "")
+        unwrapped = _unwrap_cmd_filter_command(raw_cmd)
+        cmd = " ".join(unwrapped.split())
+        if len(cmd) <= 96:
+            return f"run_command:{cmd}"
+        digest = hashlib.sha1(cmd.encode("utf-8")).hexdigest()[:10]
+        return f"run_command:{cmd[:84]}:{digest}"
     if low == "call_mcp_tool":
         srv = str(args.get("ServerName") or "").strip().lower()
         tname = str(args.get("ToolName") or "").strip().lower()
@@ -500,17 +602,18 @@ def mark_post_invocation_seen(data_dir: Path, conv_id: str, key: str) -> bool:
     """Returns True if this (conv_id, key) was NOT seen yet and marks it as seen."""
     if not conv_id or not key:
         return False
-    entry = _read_conv_entry(data_dir, "post_inv_seen", POST_INV_SEEN_FILENAME, conv_id)
-    keys = list(entry.get("keys") or [])
-    if key in keys:
-        return False
-    ts = time.time()
-    keys.append(key)
-    entry["keys"] = keys[-20:]
-    entry["ts"] = ts
-    entry["updated_ts"] = ts
-    _write_conv_entry(data_dir, "post_inv_seen", conv_id, entry)
-    return True
+    with _conv_lock(data_dir, "post_inv_seen", conv_id):
+        entry = _read_conv_entry(data_dir, "post_inv_seen", POST_INV_SEEN_FILENAME, conv_id)
+        keys = list(entry.get("keys") or [])
+        if key in keys:
+            return False
+        ts = time.time()
+        keys.append(key)
+        entry["keys"] = keys[-20:]
+        entry["ts"] = ts
+        entry["updated_ts"] = ts
+        _write_conv_entry(data_dir, "post_inv_seen", conv_id, entry)
+        return True
 
 
 def resolve_read_target(args: Dict[str, Any], cwd: str = "") -> Optional[Tuple[Path, int, int]]:
@@ -541,16 +644,25 @@ def resolve_read_target(args: Dict[str, Any], cwd: str = "") -> Optional[Tuple[P
     return target, start_line, end_line
 
 
+def _is_binary_file(target_path: Path) -> bool:
+    if target_path.suffix.lower() in _BINARY_EXTENSIONS:
+        return True
+    try:
+        with target_path.open("rb") as fh:
+            head = fh.read(4096)
+        return b"\x00" in head
+    except OSError:
+        return False
+
+
 def _estimate_effective_read_end(
     target_path: Path,
     start_line: int,
     requested_end: int,
     file_size: int,
 ) -> int:
-    # Account for Antigravity read_file truncation (800 lines or 46,080 bytes) so pagination beyond 800 lines is never blocked.
+    # Account for Antigravity read_file truncation (800 lines or 46,080 bytes + "123: " line-number prefix overhead).
     capped_by_lines = min(requested_end, start_line + _TOOL_READ_MAX_LINES - 1)
-    if requested_end < _FULL_FILE_END_LINE and file_size <= _TOOL_READ_MAX_BYTES:
-        return capped_by_lines
     try:
         with target_path.open("rb") as fh:
             line_no = 0
@@ -564,7 +676,8 @@ def _estimate_effective_read_end(
                 if line_no > capped_by_lines:
                     truncated = True
                     break
-                bytes_in_window += len(raw_line)
+                prefix_bytes = len(str(line_no)) + 2  # "<line_no>: " formatting added by Antigravity tool output
+                bytes_in_window += len(raw_line) + prefix_bytes
                 if bytes_in_window > _TOOL_READ_MAX_BYTES:
                     truncated = True
                     break
@@ -605,9 +718,12 @@ def record_pending_read_cap(
 
 def _norm_path_key(path: Path) -> str:
     try:
-        return str(path.resolve()).replace("\\", "/").lower()
+        norm = str(path.resolve()).replace("\\", "/")
     except OSError:
-        return str(path).replace("\\", "/").lower()
+        norm = str(path).replace("\\", "/")
+    if os.name == "nt" or sys.platform == "win32":
+        return norm.lower()
+    return norm
 
 
 def record_successful_read(
@@ -620,7 +736,7 @@ def record_successful_read(
     now: Optional[float] = None,
     tool_id: str = "",
 ) -> None:
-    if not conv_id or not target_path.is_file():
+    if not conv_id or not target_path.is_file() or _is_binary_file(target_path):
         return
     try:
         st = target_path.stat()
@@ -680,6 +796,30 @@ def invalidate_cached_read(data_dir: Path, conv_id: str, target_path: Path) -> N
             _write_conv_entry(data_dir, "read_cache", conv_id, conv)
 
 
+def invalidate_all_cached_reads(
+    data_dir: Path,
+    conv_id: str,
+    compaction_step_idx: Optional[int] = None,
+) -> int:
+    if not conv_id:
+        return 0
+    with _conv_lock(data_dir, "read_cache", conv_id):
+        conv = _read_conv_entry(data_dir, "read_cache", READ_CACHE_FILENAME, conv_id)
+        if not conv:
+            conv = {}
+        if compaction_step_idx is not None and compaction_step_idx > 0:
+            if int(conv.get("compaction_invalidated_step", 0)) >= compaction_step_idx:
+                return 0
+            conv["compaction_invalidated_step"] = int(compaction_step_idx)
+        files = conv.get("files")
+        cleared = len(files) if isinstance(files, dict) else 0
+        conv["files"] = {}
+        conv["pending_caps"] = {}
+        conv["updated_ts"] = time.time()
+        _write_conv_entry(data_dir, "read_cache", conv_id, conv)
+        return cleared
+
+
 def check_duplicate_read(
     data_dir: Path,
     conv_id: str,
@@ -689,7 +829,7 @@ def check_duplicate_read(
     window_s: float = 600.0,
     now: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
-    if not conv_id or not target_path.is_file():
+    if not conv_id or not target_path.is_file() or _is_binary_file(target_path):
         return None
     try:
         st = target_path.stat()
@@ -738,43 +878,44 @@ def reset_task_budget_if_new_turn(
     if not conv_id:
         return
     ts = now if now is not None else time.time()
-    entry = _read_conv_entry(data_dir, "task_budget", TASK_BUDGET_FILENAME, conv_id)
     prompt_hash = hashlib.sha1((prompt_text or "").strip().encode("utf-8")).hexdigest()[:12]
+    with _conv_lock(data_dir, "task_budget", conv_id):
+        entry = _read_conv_entry(data_dir, "task_budget", TASK_BUDGET_FILENAME, conv_id)
+        is_new_turn = (
+            not entry
+            or bool(entry.get("turn_closed", False))
+            or (bool(prompt_text.strip()) and entry.get("prompt_hash") != prompt_hash)
+        )
+        if not is_new_turn:
+            if goal_mode and not entry.get("goal_mode"):
+                entry["goal_mode"] = True
+                entry["updated_ts"] = ts
+                _write_conv_entry(data_dir, "task_budget", conv_id, entry)
+            return
 
-    is_new_turn = (
-        not entry
-        or bool(entry.get("turn_closed", False))
-        or (bool(prompt_text.strip()) and entry.get("prompt_hash") != prompt_hash)
-    )
-    if not is_new_turn:
-        if goal_mode and not entry.get("goal_mode"):
-            entry["goal_mode"] = True
-            entry["updated_ts"] = ts
-            _write_conv_entry(data_dir, "task_budget", conv_id, entry)
-        return
-
-    new_entry = {
-        "prompt_hash": prompt_hash,
-        "tool_calls": 0,
-        "turn_start_fresh": int(session_total_fresh) if int(session_total_fresh) > 0 else -1,
-        "asked_tool_at": 0,
-        "asked_fresh_at": 0,
-        "goal_mode": bool(goal_mode),
-        "turn_closed": False,
-        "updated_ts": ts,
-    }
-    _write_conv_entry(data_dir, "task_budget", conv_id, new_entry)
+        new_entry = {
+            "prompt_hash": prompt_hash,
+            "tool_calls": 0,
+            "turn_start_fresh": int(session_total_fresh) if int(session_total_fresh) > 0 else -1,
+            "asked_tool_at": 0,
+            "asked_fresh_at": 0,
+            "goal_mode": bool(goal_mode),
+            "turn_closed": False,
+            "updated_ts": ts,
+        }
+        _write_conv_entry(data_dir, "task_budget", conv_id, new_entry)
 
 
 def mark_task_turn_closed(data_dir: Path, conv_id: str, now: Optional[float] = None) -> None:
     if not conv_id:
         return
-    entry = _read_conv_entry(data_dir, "task_budget", TASK_BUDGET_FILENAME, conv_id)
-    if not entry:
-        return
-    entry["turn_closed"] = True
-    entry["updated_ts"] = now if now is not None else time.time()
-    _write_conv_entry(data_dir, "task_budget", conv_id, entry)
+    with _conv_lock(data_dir, "task_budget", conv_id):
+        entry = _read_conv_entry(data_dir, "task_budget", TASK_BUDGET_FILENAME, conv_id)
+        if not entry:
+            return
+        entry["turn_closed"] = True
+        entry["updated_ts"] = now if now is not None else time.time()
+        _write_conv_entry(data_dir, "task_budget", conv_id, entry)
 
 
 def check_and_increment_task_budget(
@@ -893,34 +1034,46 @@ def default_plugin_data_dir() -> Path:
     return default_antigravity_dir() / "plugin_data" / "kv-cache-hud"
 
 
+def _is_unexpanded_env_token(raw: str) -> bool:
+    val = raw.strip()
+    if not val:
+        return True
+    if (val.startswith("%") and val.endswith("%") and len(val) > 2) or (
+        val.startswith("${") and val.endswith("}") and len(val) > 3
+    ):
+        return True
+    return False
+
+
 def resolve_data_dir(explicit: Optional[Path] = None) -> Path:
     if explicit is not None:
-        return Path(explicit)
+        raw_exp = str(explicit).strip()
+        if not _is_unexpanded_env_token(raw_exp):
+            return Path(raw_exp)
     for env_key in ("KV_CACHE_HUD_DATA_DIR", "PLUGIN_DATA", "HUD_FILTER_DIR"):
         raw = os.environ.get(env_key, "").strip()
-        if raw:
+        if raw and not _is_unexpanded_env_token(raw):
             return Path(raw)
-    plugin_data = default_plugin_data_dir()
-    if plugin_data.is_dir():
-        return plugin_data
-    return project_root_dir()
+    return default_plugin_data_dir()
 
 
 def append_hook_event(data_dir: Path, event: Dict[str, Any]) -> None:
     path = data_dir / EVENTS_FILENAME
+    lock_path = data_dir / f"{EVENTS_FILENAME}.lock"
     payload = dict(event)
     payload.setdefault("ts", time.time())
     line = json.dumps(payload, ensure_ascii=False) + "\n"
-    for attempt in range(5):
-        try:
-            data_dir.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
-            return
-        except OSError:
-            if attempt < 4:
-                time.sleep(0.005 + random.uniform(0.0, 0.010))
-                continue
+    with _file_lock(lock_path, timeout_s=0.5):
+        for attempt in range(5):
+            try:
+                data_dir.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+                return
+            except OSError:
+                if attempt < 4:
+                    time.sleep(0.005 + random.uniform(0.0, 0.010))
+                    continue
 
 
 def write_hud_snapshot(data_dir: Path, snapshot: Dict[str, Any]) -> None:
@@ -980,6 +1133,8 @@ class HookEventTailer:
         if not self._initialized:
             self._offset = size
             self._initialized = True
+            self._seed_existing_events(now, size)
+            self._expire_stale_tools(now)
             return []
 
         if size < self._offset:
@@ -1099,30 +1254,53 @@ class HookEventTailer:
             if not bucket:
                 self.active_tools_by_sid.pop(sid, None)
 
+    def _seed_existing_events(self, now: float, file_size: int) -> None:
+        seek_pos = max(0, file_size - (MAX_EVENTS_BYTES * 2))
+        try:
+            with self.events_path.open("rb") as fh:
+                if seek_pos > 0:
+                    fh.seek(seek_pos)
+                    fh.readline()
+                chunk = fh.read()
+        except OSError:
+            return
+        for line in chunk.decode("utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+                if isinstance(ev, dict):
+                    self._apply_event(ev, now)
+            except json.JSONDecodeError:
+                continue
+
     def _trim_file_if_large(self, current_size: int) -> None:
         if current_size < MAX_EVENTS_BYTES:
             return
+        lock_path = self.data_dir / f"{EVENTS_FILENAME}.lock"
         tmp = self.events_path.with_name(f"{self.events_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            lines = self.events_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            kept = "\n".join(lines[-100:]) + ("\n" if lines else "")
-            tmp.write_text(kept, encoding="utf-8")
-            for attempt in range(5):
-                try:
-                    os.replace(tmp, self.events_path)
-                    self._offset = self.events_path.stat().st_size
-                    return
-                except OSError:
-                    if attempt < 4:
-                        time.sleep(0.015 * (attempt + 1))
-        except OSError:
-            pass
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
+        with _file_lock(lock_path, timeout_s=0.5):
+            try:
+                lines = self.events_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                kept = "\n".join(lines[-100:]) + ("\n" if lines else "")
+                tmp.write_text(kept, encoding="utf-8")
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, self.events_path)
+                        self._offset = self.events_path.stat().st_size
+                        return
+                    except OSError:
+                        if attempt < 4:
+                            time.sleep(0.015 * (attempt + 1))
+            except OSError:
+                pass
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
 
     def signals_for_session(self, sid: str) -> Dict[str, Any]:
         bucket = self.active_tools_by_sid.get(sid) or {}

@@ -26,6 +26,7 @@ const TABS = [
 export function App() {
   const [state, setState] = useState(null);
   const [tab, setTab] = useState("live");
+  const [liveSec, setLiveSec] = useState("");
   const [defenseSec, setDefenseSec] = useState("");
   const [dockExpanded, setDockExpanded] = useState(false);
   const [toast, setToast] = useState("");
@@ -41,7 +42,6 @@ export function App() {
   const toastTimerRef = useRef(null);
   const lastAlertTsRef = useRef(0);
   const bridge = getMcpBridge();
-  const isMcp = Boolean(bridge);
 
   const notify = useCallback((msg) => {
     setToast(String(msg || ""));
@@ -57,84 +57,61 @@ export function App() {
     if (next.initial_tab) {
       const mapped = mapExternalTab(next.initial_tab);
       setTab(mapped.tab);
-      if (mapped.section) setDefenseSec(mapped.section);
+      if (mapped.tab === "live") {
+        setLiveSec(mapped.section || "");
+      } else if (mapped.tab === "defense" && mapped.section) {
+        setDefenseSec(mapped.section);
+      }
     }
 
-    const g = next.guardian;
+    const alert = next.guardian?.triggered_alert;
+    const alertTs = Number(alert?.ts || 0);
+    const alertLevel = String(alert?.level || "").toLowerCase();
     const sndOn = Boolean(next.settings?.sound_enabled);
-    if (sndOn && g?.alert_ts && g.alert_ts > lastAlertTsRef.current && g.alert_level && g.alert_level !== "ok") {
-      lastAlertTsRef.current = g.alert_ts;
-      playWebAlertChime(g.alert_level);
+    if (sndOn && alertTs > lastAlertTsRef.current && alertLevel && alertLevel !== "ok" && alertLevel !== "safe") {
+      lastAlertTsRef.current = alertTs;
+      playWebAlertChime(alertLevel);
     }
   }, []);
 
   useEffect(() => {
+    if (!bridge) return undefined;
     let alive = true;
     let pollTimer = null;
-    let ws = null;
 
-    if (bridge) {
-      bridge.onStatePush?.((s) => alive && applyIncomingState(s));
-      const doPoll = async () => {
-        if (!alive) return;
-        if (!document.hidden) {
-          try {
-            const s = await bridge.pollState(false);
-            if (alive && s && s.settings) applyIncomingState(s);
-          } catch (_) {}
-        }
-        if (alive) pollTimer = setTimeout(doPoll, 1200);
-      };
-      bridge.ready?.().then(() => {
-        if (alive) doPoll();
-      });
-      const onVis = () => {
-        if (!document.hidden && alive) {
-          bridge.pollState(false).then((s) => alive && s?.settings && applyIncomingState(s)).catch(() => {});
-        }
-      };
-      document.addEventListener("visibilitychange", onVis);
-      return () => {
-        alive = false;
-        if (pollTimer) clearTimeout(pollTimer);
-        document.removeEventListener("visibilitychange", onVis);
-      };
-    }
-
-    // Standalone Web HUD: WebSocket + HTTP fallback.
-    apiGet("/api/state").then((s) => alive && applyIncomingState(s)).catch(() => {});
-    const connectWs = () => {
+    bridge.onStatePush?.((s) => alive && applyIncomingState(s));
+    const doPoll = async () => {
       if (!alive) return;
-      const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${proto}//${location.host}/ws`);
-      ws.onmessage = (ev) => {
-        if (!alive || document.hidden) return;
+      if (!document.hidden) {
         try {
-          applyIncomingState(JSON.parse(ev.data));
+          const s = await bridge.pollState(false);
+          if (alive && s && s.settings) applyIncomingState(s);
         } catch (_) {}
-      };
-      ws.onopen = () => alive && setConnected(true);
-      ws.onclose = () => {
-        if (!alive) return;
-        setConnected(false);
-        pollTimer = setTimeout(connectWs, 1500);
-      };
+      }
+      if (alive) pollTimer = setTimeout(doPoll, 1200);
     };
-    connectWs();
+    bridge.ready?.().then(() => {
+      if (alive) doPoll();
+    });
+    const onVis = () => {
+      if (!document.hidden && alive) {
+        bridge.pollState(false).then((s) => alive && s?.settings && applyIncomingState(s)).catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       if (pollTimer) clearTimeout(pollTimer);
-      try {
-        ws?.close();
-      } catch (_) {}
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [bridge, applyIncomingState]);
 
   const active = state?.active_session || null;
   const fsm = state?.fsm || {};
   const liveSessions = Array.isArray(state?.live_sessions) ? state.live_sessions : [];
+  const ttlWindow = Math.max(1, Number(state?.settings?.ttl_seconds || 300));
   const ttl = Number(active?.ttl_remaining_s ?? fsm.ttl_remaining_s ?? 0);
-  const ttlRatio = Math.max(0, Math.min(1, ttl / 300));
+  const ttlRatio = Math.max(0, Math.min(1, ttl / ttlWindow));
   const curCtx = Number(active?.current_context || 0);
   const cachePct = Number(active?.cache_pct ?? state?.scope_summary?.cache_pct ?? 0);
   const ttlTone = ttl <= 0 ? (curCtx >= 50_000 ? "danger" : "muted") : ttl <= 60 ? "warn" : "green";
@@ -220,8 +197,8 @@ export function App() {
     if (res?.json_text) {
       const ok = await safeCopyText(res.json_text);
       notify(ok ? `Đã sao chép JSON (${res.filename}).` : "Đã xuất JSON.");
-    } else if (!isMcp) {
-      window.open(`/api/export_json?session_id=${encodeURIComponent(sid || "")}`, "_blank");
+    } else {
+      notify(res?.error || "Không thể xuất JSON phiên.");
     }
   };
 
@@ -247,22 +224,6 @@ export function App() {
     notify(`Đã sao chép: ${absPath}`);
   };
 
-  const handleShutdownHud = () => {
-    setConfirmDlg({
-      title: "Tắt KenShield Standalone HUD?",
-      message: "Đóng tiến trình Web Server nền trên cổng cục bộ.",
-      confirmLabel: "Tắt HUD",
-      danger: true,
-      onConfirm: async () => {
-        setConfirmDlg(null);
-        try {
-          await fetch("/api/shutdown", { method: "POST" });
-          notify("Đã gửi lệnh tắt HUD.");
-        } catch (_) {}
-      },
-    });
-  };
-
   return (
     <div className="ks-root">
       <header className="ks-sticky-header">
@@ -274,7 +235,7 @@ export function App() {
           </div>
         </div>
 
-        <div className="ks-ttl-meter" title={`TTL 5 phút còn ${fmtTtl(ttl)}`}>
+        <div className="ks-ttl-meter" title={`TTL ${Math.round(ttlWindow)}s còn ${fmtTtl(ttl)}`}>
           <div className="ks-ttl-top">
             <span className={`ks-mono ks-ttl-num t-${ttlTone}`}>{fmtTtl(ttl)}</span>
             <span className="ks-muted ks-xs">{cachePct.toFixed(0)}%</span>
@@ -312,18 +273,6 @@ export function App() {
           >
             <Icon name={state?.settings?.sound_enabled ? "Volume2" : "VolumeX"} size={14} />
           </button>
-
-          {!isMcp && (
-            <button
-              id="btnShutdownHud"
-              type="button"
-              className="ks-icon-btn ks-icon-danger"
-              onClick={handleShutdownHud}
-              title="Tắt HUD"
-            >
-              <Icon name="Power" size={14} />
-            </button>
-          )}
         </div>
       </header>
 
@@ -382,6 +331,7 @@ export function App() {
         {tab === "live" && (
           <LiveTab
             state={state}
+            initialSection={liveSec}
             onOpenHandoff={openHandoff}
             onJumpHygiene={() => setTab("sessions")}
             onResetSavings={() =>
@@ -497,7 +447,7 @@ export function App() {
               <Icon name="Copy" size={13} />
               <span>Chốt & Sao chép</span>
             </button>
-            {isMcp && bridge?.canSendMessage?.() && (
+            {bridge?.canSendMessage?.() && (
               <button
                 type="button"
                 className="ks-btn ks-btn-accent"

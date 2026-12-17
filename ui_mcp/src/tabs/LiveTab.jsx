@@ -1,18 +1,30 @@
-import { useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import { fmtClock, fmtExact, fmtSec, fmtTok } from "../api.js";
 import { StepsBarChart } from "../charts.jsx";
 import { Icon } from "../icons.jsx";
 
 const PHASE_STEPS = [
   { key: "TOOL_LOCAL", label: "Tool Local", icon: "Terminal" },
-  { key: "UPLOAD_TTFB", label: "Gửi & TTFB", icon: "Wifi" },
-  { key: "TPU_STREAM", label: "TPU Stream", icon: "Cpu" },
-  { key: "DONE", label: "Chốt sổ", icon: "CheckCircle2" },
+  { key: "UPLOAD_WAIT_TTFB", label: "Gửi & TTFB", icon: "Wifi" },
+  { key: "TPU_THINKING_STREAM", label: "TPU Stream", icon: "Cpu" },
+  { key: "DISPATCH_COMMIT", label: "Chốt sổ", icon: "CheckCircle2" },
 ];
 
-export function LiveTab({ state, onOpenHandoff, onJumpHygiene, onResetSavings, onOpenFile }) {
+function fmtCacheRatioPct(ratio) {
+  const n = Number(ratio || 0);
+  const pct = n <= 1 ? n * 100 : n;
+  return `${pct.toFixed(0)}%`;
+}
+
+export function LiveTab({ state, initialSection = "", onOpenHandoff, onJumpHygiene, onResetSavings, onOpenFile }) {
   const [stepFilter, setStepFilter] = useState("all");
   const [showAllSteps, setShowAllSteps] = useState(false);
+
+  useEffect(() => {
+    if (initialSection === "steps") {
+      document.getElementById("ks-steps-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [initialSection]);
 
   const active = state?.active_session || null;
   const scope = state?.scope_summary || {};
@@ -20,6 +32,7 @@ export function LiveTab({ state, onOpenHandoff, onJumpHygiene, onResetSavings, o
   const savings = state?.savings || {};
   const hygiene = state?.context_hygiene || {};
   const latency = state?.latency_profile || {};
+  const analytics = state?.analytics || {};
   const preflight = state?.preflight || {};
   const steps = Array.isArray(state?.steps) ? state.steps : [];
 
@@ -34,14 +47,18 @@ export function LiveTab({ state, onOpenHandoff, onJumpHygiene, onResetSavings, o
   const visibleSteps = showAllSteps ? filteredSteps.slice(0, 120) : filteredSteps.slice(0, 16);
   const cachePct = Number(scope.cache_pct ?? active?.cache_pct ?? 0);
   const curCtx = Number(active?.current_context || 0);
-  const totalSaved =
-    Number(savings.lifetime_saved_tokens || 0) +
-    Number(preflight.dup_read_saved_tokens || 0) +
-    Number(preflight.cmd_diet_saved_tokens || 0);
+  const guardMetrics = savings.guard_event_metrics || {};
+  const dupEst = Number(guardMetrics.dup_read_blocked_est_tokens?.tokens ?? preflight.dup_read_saved_tokens ?? 0);
+  const dietEst = Number(guardMetrics.cmd_diet_compressed_est_tokens?.tokens ?? preflight.cmd_diet_saved_tokens ?? 0);
+  const ttlEst = Number(guardMetrics.ttl_warning_followup_tokens?.tokens ?? savings.lifetime_guard_rescued_tokens ?? 0);
+  const handoffEst = Number(
+    savings.modeled_handoff_opportunity_tokens?.lifetime ?? savings.lifetime_modeled_handoff_tokens ?? 0
+  );
+  const totalSaved = dupEst + dietEst + ttlEst + handoffEst;
   const hygScore = Number(hygiene.score ?? 100);
   const hygTone = hygScore >= 80 ? "green" : hygScore >= 55 ? "warn" : "danger";
 
-  const curPhase = String(fsm.phase || "IDLE");
+  const curPhase = String(fsm.phase || "IDLE_COOLING");
   const recentFiles = Array.isArray(active?.recent_files) ? active.recent_files : [];
 
   return (
@@ -77,26 +94,26 @@ export function LiveTab({ state, onOpenHandoff, onJumpHygiene, onResetSavings, o
         <div className="ks-card ks-kpi">
           <div className="ks-kpi-label">
             <Icon name="Sparkles" size={13} />
-            <span>Token Tiết Kiệm</span>
+            <span>Ước Tính Tiết Kiệm</span>
             <button type="button" className="ks-mini-link" onClick={onResetSavings} title="Đặt lại bộ đếm">
               Reset
             </button>
           </div>
           <div className="ks-kpi-value t-cyan">{fmtTok(totalSaved)}</div>
-          <div className="ks-kpi-sub">
-            Cứu TTL {fmtTok(savings.lifetime_saved_tokens)} · Diet {fmtTok((preflight.cmd_diet_saved_tokens || 0) + (preflight.dup_read_saved_tokens || 0))}
+          <div className="ks-kpi-sub" title="Tách biệt khỏi Cache Hit của provider; chỉ tính guard/diet & handoff mô phỏng.">
+            Diet/Dup {fmtTok(dupEst + dietEst)} · TTL/Handoff {fmtTok(ttlEst + handoffEst)}
           </div>
         </div>
 
         <button type="button" className="ks-card ks-kpi ks-kpi-btn" onClick={onJumpHygiene}>
           <div className="ks-kpi-label">
             <Icon name="Gauge" size={13} />
-            <span>Vệ Sinh Ngữ Cảnh</span>
+            <span>Áp Lực Ngữ Cảnh</span>
             <span className={`ks-badge ks-badge-${hygTone}`}>{hygiene.grade || "CLEAN"}</span>
           </div>
           <div className={`ks-kpi-value t-${hygTone}`}>{hygScore}/100</div>
           <div className="ks-kpi-sub ks-truncate">
-            {hygiene.rot_warning ? "Context Rot — nên Smart Handoff" : "Bấm xem phân tích chi tiết"}
+            {hygiene.rot_warning ? "Áp lực ngữ cảnh cao — nên Smart Handoff" : "Bấm xem phân tích chi tiết"}
           </div>
         </button>
       </section>
@@ -108,13 +125,14 @@ export function LiveTab({ state, onOpenHandoff, onJumpHygiene, onResetSavings, o
             <span>Vòng đời 1 Step</span>
           </div>
           <span className="ks-pill ks-pill-subtle">
-            {curPhase === "IDLE" ? "Sẵn sàng" : `${curPhase} · ${fmtSec(fsm.phase_elapsed_s)}`}
+            {curPhase === "IDLE_COOLING" ? "Sẵn sàng" : `${curPhase} · ${fmtSec(fsm.phase_elapsed_s)}`}
           </span>
         </div>
 
         <div className="ks-phase-track">
           {PHASE_STEPS.map((p) => {
-            const isActive = curPhase === p.key || (curPhase === "MONITOR" && p.key === "DONE");
+            const isActive =
+              curPhase === p.key || (Boolean(fsm.dispatch_active) && p.key === "DISPATCH_COMMIT");
             return (
               <div key={p.key} className={`ks-phase-node ${isActive ? "is-active" : ""}`}>
                 <Icon name={p.icon} size={13} />
@@ -128,6 +146,7 @@ export function LiveTab({ state, onOpenHandoff, onJumpHygiene, onResetSavings, o
           <span>TTFB TB: <strong>{fmtSec(latency.avg_ttfb_s)}</strong></span>
           <span>TPU TB: <strong>{fmtSec(latency.avg_thinking_gen_s)}</strong></span>
           <span>Tốc độ: <strong>{Number(latency.avg_tok_per_s || 0).toFixed(0)} tok/s</strong></span>
+          <span>Fresh TB ấm: <strong>{fmtTok(analytics.median_warm_fresh_per_step || 0)}</strong></span>
           <span>Tệp chạm: <strong>{recentFiles.length}</strong></span>
         </div>
 
@@ -212,7 +231,7 @@ export function LiveTab({ state, onOpenHandoff, onJumpHygiene, onResetSavings, o
                     <span className="ks-ml-auto ks-mono ks-xs">{fmtSec(st.total_latency_s)}</span>
                   </div>
                   <div className="ks-step-nums">
-                    <span>Cache <strong className="t-green">{fmtTok(st.cache_read_tokens)}</strong> ({Number(st.cache_ratio || 0).toFixed(0)}%)</span>
+                    <span>Cache <strong className="t-green">{fmtTok(st.cache_read_tokens)}</strong> ({fmtCacheRatioPct(st.cache_ratio)})</span>
                     <span>Fresh <strong className={st.is_bloat ? "t-warn" : "t-cyan"}>{fmtTok(st.input_tokens)}</strong></span>
                     <span>Out <strong>{fmtTok(st.output_tokens)}</strong></span>
                     <span title={`${fmtExact(st.context_tokens)} tokens`}>Ctx <strong>{fmtTok(st.context_tokens)}</strong></span>
@@ -240,7 +259,7 @@ export function LiveTab({ state, onOpenHandoff, onJumpHygiene, onResetSavings, o
         <div className="ks-callout ks-callout-warn">
           <Icon name="AlertTriangle" size={16} />
           <div className="ks-callout-body">
-            <strong>Phát hiện Context Rot ({hygScore}/100)</strong>
+            <strong>Cảnh báo phình ngữ cảnh ({hygScore}/100)</strong>
             <p>{hygiene.recommendation}</p>
           </div>
           <button type="button" className="ks-btn ks-btn-primary ks-btn-sm" onClick={() => onOpenHandoff(active?.session_id)}>

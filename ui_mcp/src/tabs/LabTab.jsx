@@ -133,7 +133,7 @@ export function LabTab({ state, onNotify }) {
         </div>
       </section>
 
-      {compiled?.ok && (
+      {compiled && (compiled.ok || isBlocked) && (
         <section className="ks-card">
           <div className="ks-card-head ks-wrap">
             <div className="ks-card-title">
@@ -159,16 +159,23 @@ export function LabTab({ state, onNotify }) {
             <div className="ks-callout ks-callout-danger">
               <Icon name="ShieldAlert" size={15} />
               <div className="ks-callout-body">
-                <strong>Đã khóa nút gửi vì vi phạm Preflight DLP.</strong>
+                <strong>Đã khóa xuất & gửi vì vi phạm Preflight DLP.</strong>
                 <p>Hãy gỡ bỏ bí mật/từ khóa bị cấm rồi biên dịch lại.</p>
               </div>
             </div>
           )}
 
-          <pre className="ks-code-box">{compiled.compiled_prompt}</pre>
+          {(compiled.compiled_prompt || compiled.masked_preview) && (
+            <pre className="ks-code-box">{compiled.compiled_prompt || compiled.masked_preview}</pre>
+          )}
 
           <div className="ks-btn-row ks-wrap">
-            <button type="button" className="ks-btn ks-btn-ghost ks-btn-sm" onClick={handleCopy}>
+            <button
+              type="button"
+              className="ks-btn ks-btn-ghost ks-btn-sm"
+              disabled={isBlocked || !compiled.compiled_prompt}
+              onClick={handleCopy}
+            >
               <Icon name="Copy" size={13} />
               <span>Sao chép</span>
             </button>

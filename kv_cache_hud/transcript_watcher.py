@@ -22,6 +22,40 @@ _RE_CHECK_TODO = re.compile(r"^\s*[-*]\s+\[\s\]\s+")
 DEFAULT_PROJECT_NAME = "Chưa gắn dự án"
 
 
+_RE_DRIVE_PREFIX = re.compile(r"^/[A-Za-z]:(?:/|$)")
+_MIN_VALID_YEAR = 2000
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+
+def _interval_union_duration(intervals: List[Tuple[float, float]]) -> float:
+    valid = [(s, e) for s, e in intervals if e >= s]
+    if not valid:
+        return 0.0
+    valid.sort(key=lambda pair: (pair[0], pair[1]))
+    total = 0.0
+    cur_s, cur_e = valid[0]
+    for s, e in valid[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return max(0.0, total)
+
+
 def parse_workspace_uri(raw: str) -> Tuple[str, str]:
     s = (raw or "").strip()
     if not s:
@@ -37,11 +71,14 @@ def parse_workspace_uri(raw: str) -> Tuple[str, str]:
     if not uri:
         return "", DEFAULT_PROJECT_NAME
     decoded = unquote(uri)
-    if decoded.lower().startswith("file:///"):
-        decoded = decoded[8:]
-    elif decoded.lower().startswith("file://"):
+    if decoded.lower().startswith("file://"):
         decoded = decoded[7:]
-    decoded = decoded.replace("\\", "/").rstrip("/")
+        # Strip leading slash only for Windows drive URIs (/d:/foo -> d:/foo); preserve POSIX /home/user/proj.
+        if _RE_DRIVE_PREFIX.match(decoded):
+            decoded = decoded[1:]
+    decoded = decoded.replace("\\", "/")
+    if decoded != "/":
+        decoded = decoded.rstrip("/")
     if not decoded:
         return "", DEFAULT_PROJECT_NAME
     parts = [p for p in decoded.split("/") if p]
@@ -105,8 +142,8 @@ def _summarize_tool_actions(tool_calls: Any, ts: float, step_index: int) -> List
     return actions
 
 
-def parse_iso_timestamp(value: str) -> Optional[float]:
-    if not value:
+def parse_iso_timestamp(value: Any) -> Optional[float]:
+    if not isinstance(value, str) or not value.strip():
         return None
     s = value.strip()
     if s.endswith("Z"):
@@ -116,9 +153,15 @@ def parse_iso_timestamp(value: str) -> Optional[float]:
         dt = datetime.fromisoformat(s)
     except ValueError:
         return None
+    if dt.year < _MIN_VALID_YEAR:
+        return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    try:
+        ts = dt.timestamp()
+    except (OSError, OverflowError, ValueError):
+        return None
+    return ts if ts > 0.0 else None
 
 
 def simplify_model_name(raw_name: str) -> str:
@@ -156,6 +199,26 @@ def _extract_tool_names(tool_calls: Any) -> List[str]:
     return names
 
 
+def _extract_touched_files(tool_calls: Any) -> List[str]:
+    if not isinstance(tool_calls, list):
+        return []
+    files: List[str] = []
+    for item in tool_calls:
+        if not isinstance(item, dict):
+            continue
+        args = item.get("args")
+        if not isinstance(args, dict):
+            continue
+        for key in ("Path", "AbsolutePath", "TargetFile", "file_path"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                cleaned = val.strip().strip('"')
+                if cleaned and cleaned not in files:
+                    files.append(cleaned)
+                break
+    return files
+
+
 @dataclass
 class StepRecord:
     step_index: int
@@ -176,6 +239,7 @@ class StepRecord:
     model_changed: bool
     gap_seconds: float
     tool_calls: List[str] = field(default_factory=list)
+    touched_files: List[str] = field(default_factory=list)
     tool_local_s: float = 0.0
     ttfb_s: float = 0.0
     thinking_gen_s: float = 0.0
@@ -185,6 +249,9 @@ class StepRecord:
     long_gap_before: bool = False
     historical: bool = True
     endpoint_ip: str = ""
+    status: str = "DONE"
+    is_partial_miss: bool = False
+    cache_drop_ratio: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -201,11 +268,14 @@ class StepRecord:
             "delta_context": self.delta_context,
             "is_bloat": self.is_bloat,
             "is_cache_miss": self.is_cache_miss,
+            "is_partial_miss": self.is_partial_miss,
+            "cache_drop_ratio": round(self.cache_drop_ratio, 4),
             "miss_reason": self.miss_reason,
             "model": self.model,
             "model_changed": self.model_changed,
             "gap_seconds": round(self.gap_seconds, 2),
             "tool_calls": self.tool_calls,
+            "touched_files": self.touched_files,
             "tool_local_s": round(self.tool_local_s, 2),
             "ttfb_s": round(self.ttfb_s, 2),
             "thinking_gen_s": round(self.thinking_gen_s, 2),
@@ -215,6 +285,7 @@ class StepRecord:
             "long_gap_before": self.long_gap_before,
             "historical": self.historical,
             "endpoint_ip": self.endpoint_ip,
+            "status": self.status,
         }
 
 
@@ -234,6 +305,7 @@ class SessionLedger:
     preview: str = ""
     file_offset: int = 0
     file_mtime: float = 0.0
+    file_ino: int = 0
     current_model: str = "Unknown"
     pending_model_change: bool = False
     steps: List[StepRecord] = field(default_factory=list)
@@ -249,6 +321,7 @@ class SessionLedger:
     pending_tools: List[str] = field(default_factory=list)
     pending_hint_ts: float = 0.0
     pending_tool_dur_s: float = 0.0
+    pending_tool_intervals: List[Tuple[float, float]] = field(default_factory=list)
     last_user_prompt: str = ""
     first_user_prompt: str = ""
     recent_files: List[str] = field(default_factory=list)
@@ -259,6 +332,7 @@ class SessionLedger:
     _prev_generic_done_ts: float = 0.0
     _prev_user_ts: float = 0.0
     _model_before_last: str = ""
+    _last_stat_ts: float = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -318,6 +392,7 @@ class TranscriptWatcher:
         miss_ratio_threshold: float = 0.50,
         miss_min_prev_context: int = 10000,
         hidden_session_ids: Optional[Iterable[str]] = None,
+        max_loaded_sessions: int = 120,
     ) -> None:
         self.antigravity_dir = antigravity_dir
         self.brain_dir = antigravity_dir / "brain"
@@ -326,9 +401,12 @@ class TranscriptWatcher:
         self.bloat_threshold = bloat_threshold
         self.miss_ratio_threshold = miss_ratio_threshold
         self.miss_min_prev_context = miss_min_prev_context
+        self.max_loaded_sessions = max(10, int(max_loaded_sessions))
         self.hidden_sessions: Set[str] = {str(x) for x in (hidden_session_ids or []) if str(x).strip()}
         self.sessions: Dict[str, SessionLedger] = {}
         self._last_db_scan = 0.0
+        self._last_discover_ts = 0.0
+        self._disk_discovered_sids: Set[str] = set()
         self._db_meta: Dict[str, Dict[str, Any]] = {}
         self._checklist_cache: Dict[str, Tuple[float, int, int]] = {}
 
@@ -391,20 +469,59 @@ class TranscriptWatcher:
                 except sqlite3.Error:
                     pass
 
-    def _discover_sessions(self) -> None:
-        if not self.brain_dir.exists():
+    def _discover_sessions(self, now: float = 0.0, force: bool = True) -> None:
+        if not force and self.sessions and (now - self._last_discover_ts) < 2.0:
             return
-        for entry in self.brain_dir.iterdir():
+        self._last_discover_ts = now
+        if not self.brain_dir.exists():
+            for sid in list(self._disk_discovered_sids):
+                self.sessions.pop(sid, None)
+            self._disk_discovered_sids.clear()
+            return
+        found: List[Tuple[float, str, Path]] = []
+        present_sids: Set[str] = set()
+        try:
+            entries = list(self.brain_dir.iterdir())
+        except OSError:
+            return
+        for entry in entries:
             if not entry.is_dir():
                 continue
             sid = entry.name
             if sid == "tempmediaStorage" or sid in self.hidden_sessions:
                 continue
             tpath = entry / ".system_generated" / "logs" / "transcript.jsonl"
-            if not tpath.exists():
+            try:
+                st = tpath.stat()
+            except OSError:
                 continue
+            present_sids.add(sid)
+            found.append((st.st_mtime, sid, tpath))
+
+        # Remove externally deleted disk-backed sessions cleanly without wiping synthetic in-memory ledgers.
+        for sid in list(self._disk_discovered_sids):
+            if sid not in present_sids:
+                self.sessions.pop(sid, None)
+                self._disk_discovered_sids.discard(sid)
+
+        # Keep running sessions + most recently modified up to max_loaded_sessions.
+        found.sort(
+            key=lambda item: (
+                self.is_session_running(item[1]),
+                item[0],
+            ),
+            reverse=True,
+        )
+        keep_sids = {sid for _, sid, _ in found[: self.max_loaded_sessions]}
+        for sid in list(self._disk_discovered_sids):
+            if sid not in keep_sids:
+                self.sessions.pop(sid, None)
+                self._disk_discovered_sids.discard(sid)
+
+        for mtime, sid, tpath in found[: self.max_loaded_sessions]:
+            self._disk_discovered_sids.add(sid)
             if sid not in self.sessions:
-                self.sessions[sid] = SessionLedger(session_id=sid, transcript_path=tpath)
+                self.sessions[sid] = SessionLedger(session_id=sid, transcript_path=tpath, file_mtime=mtime)
 
     def _consume_line(self, ledger: SessionLedger, raw_line: str) -> Optional[StepRecord]:
         raw_line = raw_line.strip()
@@ -414,10 +531,12 @@ class TranscriptWatcher:
             obj = json.loads(raw_line)
         except json.JSONDecodeError:
             return None
+        if not isinstance(obj, dict):
+            return None
 
-        ev_type = str(obj.get("type", ""))
-        status = str(obj.get("status", ""))
-        created_at = str(obj.get("created_at", ""))
+        ev_type = str(obj.get("type") or "")
+        status = str(obj.get("status") or "")
+        created_at = str(obj.get("created_at") or "")
         ts = parse_iso_timestamp(created_at) or ledger.last_event_ts or ledger.file_mtime
         content = str(obj.get("content") or "")
 
@@ -451,7 +570,8 @@ class TranscriptWatcher:
             t_start = parse_iso_timestamp(m_c.group(1)) if m_c else None
             t_done = parse_iso_timestamp(m_d.group(1)) if m_d else None
             if t_start and t_done and t_done >= t_start:
-                ledger.pending_tool_dur_s += (t_done - t_start)
+                ledger.pending_tool_intervals.append((t_start, t_done))
+                ledger.pending_tool_dur_s = _interval_union_duration(ledger.pending_tool_intervals)
             done_ts = t_done or ts
             ledger._prev_generic_done_ts = done_ts
             ledger.pending_hint = "WAITING_TPU"
@@ -459,16 +579,29 @@ class TranscriptWatcher:
             ledger.pending_hint_ts = done_ts
             return None
 
-        if ev_type == "PLANNER_RESPONSE" and status == "DONE":
-            in_tok = int(obj.get("input_tokens") or 0)
-            cache_tok = int(obj.get("cache_read_tokens") or 0)
-            out_tok = int(obj.get("output_tokens") or 0)
-            step_idx = int(obj.get("step_index") or 0)
-            tools = _extract_tool_names(obj.get("tool_calls"))
-            self._record_recent_files(ledger, obj.get("tool_calls"))
-            self._record_recent_actions(ledger, obj.get("tool_calls"), ts, step_idx)
+        if ev_type == "PLANNER_RESPONSE" and status in ("DONE", "ERROR"):
+            raw_model = str(obj.get("model") or "").strip()
+            if raw_model:
+                norm_model = simplify_model_name(raw_model)
+                if ledger.current_model != "Unknown" and norm_model != ledger.current_model:
+                    ledger.pending_model_change = True
+                ledger.current_model = norm_model
 
-            if tools:
+            in_tok = max(0, _safe_int(obj.get("input_tokens"), 0))
+            cache_tok = max(0, _safe_int(obj.get("cache_read_tokens"), 0))
+            out_tok = max(0, _safe_int(obj.get("output_tokens"), 0))
+            step_idx = _safe_int(obj.get("step_index"), 0)
+            tools = _extract_tool_names(obj.get("tool_calls")) if status == "DONE" else []
+            touched_files = _extract_touched_files(obj.get("tool_calls")) if status == "DONE" else []
+            if status == "DONE":
+                self._record_recent_files(ledger, obj.get("tool_calls"))
+                self._record_recent_actions(ledger, obj.get("tool_calls"), ts, step_idx)
+
+            if status == "ERROR":
+                ledger.pending_hint = "IDLE"
+                ledger.pending_tools = []
+                ledger.pending_hint_ts = ts
+            elif tools:
                 ledger.pending_hint = "TOOL_LOCAL"
                 ledger.pending_tools = tools
                 ledger.pending_hint_ts = ts
@@ -478,6 +611,8 @@ class TranscriptWatcher:
                 ledger.pending_hint_ts = ts
 
             if in_tok == 0 and cache_tok == 0 and out_tok == 0:
+                ledger.pending_tool_intervals.clear()
+                ledger.pending_tool_dur_s = 0.0
                 return None
 
             prev = ledger.steps[-1] if ledger.steps else None
@@ -486,11 +621,17 @@ class TranscriptWatcher:
             delta_ctx = context_tok - prev_context if prev else context_tok
             gap_s = max(0.0, ts - prev.timestamp) if prev else 0.0
 
-            is_miss = bool(
-                prev
-                and prev_context >= self.miss_min_prev_context
-                and cache_tok < (prev_context * self.miss_ratio_threshold)
-            )
+            cache_drop_ratio = 0.0
+            is_full_miss = False
+            is_partial_miss = False
+            if prev and prev_context >= self.miss_min_prev_context:
+                cache_drop_ratio = max(0.0, min(1.0, 1.0 - (cache_tok / prev_context)))
+                is_full_miss = cache_tok < (prev_context * self.miss_ratio_threshold)
+                if not is_full_miss:
+                    dropped_tokens = prev_context - cache_tok
+                    is_partial_miss = cache_drop_ratio >= 0.15 and dropped_tokens >= max(5000, int(prev_context * 0.15))
+
+            is_miss = bool(is_full_miss or is_partial_miss)
             is_bloat = bool(prev and delta_ctx >= self.bloat_threshold)
 
             miss_reason = ""
@@ -499,30 +640,33 @@ class TranscriptWatcher:
                     miss_reason = "MODEL_CHANGE"
                 elif gap_s >= self.ttl_seconds:
                     miss_reason = "TTL_TIMEOUT"
+                elif is_partial_miss:
+                    miss_reason = "PARTIAL_PREFIX_DROP"
                 else:
                     miss_reason = "UNKNOWN_OR_ENDPOINT_SWITCH"
                 ledger.cache_miss_count += 1
             if is_bloat:
                 ledger.bloat_count += 1
 
-            tool_s = ledger.pending_tool_dur_s
+            tool_s = _interval_union_duration(ledger.pending_tool_intervals) if ledger.pending_tool_intervals else ledger.pending_tool_dur_s
+            ledger.pending_tool_intervals.clear()
             ledger.pending_tool_dur_s = 0.0
 
             wait_start = max(ledger._prev_generic_done_ts, ledger._prev_user_ts)
             if prev and wait_start < prev.timestamp:
                 wait_start = prev.timestamp
-            wall_s = max(0.2, ts - wait_start) if wait_start > 0 else 1.0
-            if wall_s > 600.0:
-                wall_s = 1.0
-            ttfb_est = min(wall_s * 0.28, 25.0)
-            gen_est = max(0.1, wall_s - ttfb_est)
-            tok_s = out_tok / gen_est if (out_tok > 0 and gen_est > 0) else 0.0
+            raw_wall = (ts - wait_start) if (wait_start > 0 and ts >= wait_start) else 0.0
+            wall_s = raw_wall if raw_wall <= 3600.0 else 0.0
+            # Historical transcript records do not expose network TTFB separately; report observed wall time honestly.
+            ttfb_s = 0.0
+            gen_s = wall_s
+            tok_s = (out_tok / gen_s) if (out_tok > 0 and gen_s >= 0.2) else 0.0
 
             cache_ratio = (cache_tok / context_tok) if context_tok > 0 else 0.0
             fresh_ratio = (in_tok / context_tok) if context_tok > 0 else 0.0
 
             rec = StepRecord(
-                step_index=int(obj.get("step_index") or 0),
+                step_index=step_idx,
                 llm_step_num=len(ledger.steps) + 1,
                 created_at=created_at,
                 timestamp=ts,
@@ -540,14 +684,18 @@ class TranscriptWatcher:
                 model_changed=ledger.pending_model_change,
                 gap_seconds=gap_s,
                 tool_calls=tools,
+                touched_files=touched_files,
                 tool_local_s=tool_s,
-                ttfb_s=ttfb_est,
-                thinking_gen_s=gen_est,
+                ttfb_s=ttfb_s,
+                thinking_gen_s=gen_s,
                 monitor_s=0.0,
                 total_latency_s=wall_s + tool_s,
                 tok_per_s=tok_s,
                 long_gap_before=gap_s >= self.ttl_seconds,
                 historical=True,
+                status=status,
+                is_partial_miss=is_partial_miss,
+                cache_drop_ratio=cache_drop_ratio,
             )
 
             ledger.pending_model_change = False
@@ -562,23 +710,12 @@ class TranscriptWatcher:
 
     @staticmethod
     def _record_recent_files(ledger: SessionLedger, tool_calls: Any) -> None:
-        if not isinstance(tool_calls, list):
-            return
-        for item in tool_calls:
-            if not isinstance(item, dict):
-                continue
-            args = item.get("args")
-            if not isinstance(args, dict):
-                continue
-            for key in ("Path", "AbsolutePath", "TargetFile", "file_path"):
-                val = args.get(key)
-                if isinstance(val, str) and val:
-                    cleaned = val.strip('"')
-                    if cleaned in ledger.recent_files:
-                        ledger.recent_files.remove(cleaned)
-                    ledger.recent_files.append(cleaned)
-                    if len(ledger.recent_files) > 12:
-                        ledger.recent_files.pop(0)
+        for cleaned in _extract_touched_files(tool_calls):
+            if cleaned in ledger.recent_files:
+                ledger.recent_files.remove(cleaned)
+            ledger.recent_files.append(cleaned)
+            if len(ledger.recent_files) > 12:
+                ledger.recent_files.pop(0)
 
     @staticmethod
     def _record_recent_actions(
@@ -669,18 +806,34 @@ class TranscriptWatcher:
         ledger.checklist_total = best_total
         ledger.checklist_source = best_source
 
-    def _sync_session(self, ledger: SessionLedger) -> List[StepRecord]:
+    def _sync_session(self, ledger: SessionLedger, now: float = 0.0, force: bool = True) -> List[StepRecord]:
         new_steps: List[StepRecord] = []
         meta = self._db_meta.get(ledger.session_id)
         self._apply_db_meta(ledger, meta)
 
+        # Throttle stat() I/O on old idle sessions during high-frequency polling.
+        if (
+            not force
+            and ledger.file_offset > 0
+            and not ledger.is_running
+            and (now - ledger.file_mtime) > 900.0
+            and (now - ledger._last_stat_ts) < 5.0
+        ):
+            return new_steps
+        ledger._last_stat_ts = now
+
         try:
             st = ledger.transcript_path.stat()
         except OSError:
+            if ledger.session_id in self._disk_discovered_sids:
+                self.sessions.pop(ledger.session_id, None)
+                self._disk_discovered_sids.discard(ledger.session_id)
             return new_steps
 
-        if st.st_size < ledger.file_offset:
-            # File truncated or rewritten; rebuild from start.
+        cur_ino = int(getattr(st, "st_ino", 0) or 0)
+        file_replaced = bool(cur_ino and ledger.file_ino and cur_ino != ledger.file_ino)
+        if st.st_size < ledger.file_offset or file_replaced:
+            # File truncated or replaced in-place without shrinkage; rebuild cleanly from start.
             sid = ledger.session_id
             tpath = ledger.transcript_path
             ledger = SessionLedger(session_id=sid, transcript_path=tpath)
@@ -688,6 +841,7 @@ class TranscriptWatcher:
             self.sessions[sid] = ledger
 
         ledger.file_mtime = st.st_mtime
+        ledger.file_ino = cur_ino
         if st.st_size == ledger.file_offset:
             return new_steps
 
@@ -802,11 +956,13 @@ class TranscriptWatcher:
 
     def poll(self, now: float, force_db: bool = False) -> Dict[str, List[StepRecord]]:
         self._refresh_db_metadata(now, force=force_db)
-        self._discover_sessions()
+        self._discover_sessions(now=now, force=force_db or not self.sessions)
         updated: Dict[str, List[StepRecord]] = {}
         for sid in list(self.sessions.keys()):
-            ledger = self.sessions[sid]
-            new_steps = self._sync_session(ledger)
+            ledger = self.sessions.get(sid)
+            if ledger is None:
+                continue
+            new_steps = self._sync_session(ledger, now=now, force=force_db)
             if new_steps:
                 updated[sid] = new_steps
         return updated

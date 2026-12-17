@@ -55,6 +55,8 @@ _EXT_LANG = {
     ".md": "markdown",
 }
 
+MAX_AST_READ_BYTES = 2 * 1024 * 1024
+
 _IMPORT_LINE_RE = re.compile(
     r"^\s*(?:import\b|from\s+\S+\s+import\b|#include\b|using\b|use\s+\S+|package\b|const\s+\S+\s*=\s*require\()"
 )
@@ -62,8 +64,8 @@ _IMPORT_LINE_RE = re.compile(
 _C_LIKE_DECL_RE = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:public|private|protected|internal|static|inline|virtual|extern|async|unsafe|pub(?:\([^)]*\))?|\s)*"
     r"(?:(class|struct|enum|interface|trait|impl|type|namespace)\s+([A-Za-z_]\w*)|"
-    r"(?:function|fn|func|def)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(([^)]*)\)|"
-    r"(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>)"
+    r"(?:function|fn|func|def)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)(?:\s*<[^>]*>)?\s*\(([^)]*)\)|"
+    r"(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*=>)"
 )
 
 _C_FUNC_RE = re.compile(
@@ -77,27 +79,97 @@ def _est_tokens(text: str) -> int:
     return max(1, len(text) // 4) if text else 0
 
 
-def _strip_comments_and_strings(line: str) -> str:
-    cleaned = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', line)
-    cleaned = re.sub(r"//.*$", "", cleaned)
-    return cleaned
+def _scan_brace_tokens(line: str, state: Dict[str, Any]) -> Tuple[int, int, bool]:
+    """Stateful scanner handling /* */, //, strings, and JS/TS template literals `${...}`."""
+    opens = 0
+    closes = 0
+    saw_semi = False
+    i = 0
+    n = len(line)
+    in_block = bool(state.get("in_block", False))
+    quote = str(state.get("quote", ""))  # "", "'", '"', "`"
+    tpl_depths: List[int] = list(state.get("tpl_depths", []))
+    brace_depth = int(state.get("brace_depth", 0))
+
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_block:
+            if ch == "*" and nxt == "/":
+                in_block = False
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if quote == "`":
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                quote = ""
+                i += 1
+                continue
+            if ch == "$" and nxt == "{":
+                tpl_depths.append(brace_depth)
+                brace_depth += 1
+                opens += 1
+                quote = ""
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            in_block = True
+            i += 2
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            opens += 1
+        elif ch == "}":
+            brace_depth -= 1
+            closes += 1
+            if tpl_depths and brace_depth == tpl_depths[-1]:
+                tpl_depths.pop()
+                quote = "`"
+        elif ch == ";" and not tpl_depths:
+            saw_semi = True
+        i += 1
+
+    state["in_block"] = in_block
+    state["quote"] = quote if quote == "`" else ""
+    state["tpl_depths"] = tpl_depths
+    state["brace_depth"] = brace_depth
+    return opens, closes, saw_semi
 
 
 def _find_brace_block_end(lines: List[str], start_idx: int) -> int:
-    depth = 0
     seen_open = False
     n = len(lines)
+    state: Dict[str, Any] = {"in_block": False, "quote": "", "tpl_depths": [], "brace_depth": 0}
     for idx in range(start_idx, min(n, start_idx + 1500)):
-        cleaned = _strip_comments_and_strings(lines[idx])
-        for ch in cleaned:
-            if ch == "{":
-                depth += 1
-                seen_open = True
-            elif ch == "}":
-                depth -= 1
-                if seen_open and depth <= 0:
-                    return idx + 1
-        if not seen_open and ";" in cleaned and idx >= start_idx + 1:
+        opens, _, saw_semi = _scan_brace_tokens(lines[idx], state)
+        if opens > 0:
+            seen_open = True
+        if seen_open and int(state["brace_depth"]) <= 0:
+            return idx + 1
+        if not seen_open and saw_semi and idx >= start_idx + 1:
             return idx + 1
     return min(n, start_idx + 1)
 
@@ -120,12 +192,19 @@ def _outline_python(source: str) -> List[Dict[str, Any]]:
     tree = ast.parse(source)
     symbols: List[Dict[str, Any]] = []
 
+    def _node_start(node: ast.AST) -> int:
+        decs = getattr(node, "decorator_list", None) or []
+        lines = [int(getattr(node, "lineno", 1) or 1)]
+        lines.extend(int(getattr(d, "lineno", lines[0]) or lines[0]) for d in decs)
+        return min(lines)
+
     def _visit_body(nodes: List[ast.stmt], parent: str = "") -> None:
         for node in nodes:
             if isinstance(node, ast.ClassDef):
                 bases = [ast.unparse(b) for b in node.bases] if hasattr(ast, "unparse") else []
                 sig = f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}"
                 qname = f"{parent}.{node.name}" if parent else node.name
+                s_ln = _node_start(node)
                 symbols.append(
                     {
                         "kind": "class",
@@ -133,7 +212,7 @@ def _outline_python(source: str) -> List[Dict[str, Any]]:
                         "qualified_name": qname,
                         "parent": parent,
                         "signature": sig[:100],
-                        "start_line": int(node.lineno),
+                        "start_line": s_ln,
                         "end_line": int(getattr(node, "end_lineno", node.lineno)),
                     }
                 )
@@ -142,6 +221,7 @@ def _outline_python(source: str) -> List[Dict[str, Any]]:
                 prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
                 arg_txt = _format_py_args(node.args)
                 qname = f"{parent}.{node.name}" if parent else node.name
+                s_ln = _node_start(node)
                 symbols.append(
                     {
                         "kind": "method" if parent else "function",
@@ -149,7 +229,7 @@ def _outline_python(source: str) -> List[Dict[str, Any]]:
                         "qualified_name": qname,
                         "parent": parent,
                         "signature": f"{prefix} {qname}({arg_txt})"[:110],
-                        "start_line": int(node.lineno),
+                        "start_line": s_ln,
                         "end_line": int(getattr(node, "end_lineno", node.lineno)),
                     }
                 )
@@ -160,7 +240,23 @@ def _outline_python(source: str) -> List[Dict[str, Any]]:
 
 def _outline_markdown(lines: List[str]) -> List[Dict[str, Any]]:
     headings: List[Tuple[int, int, str]] = []
+    fence_char = ""
+    fence_len = 0
     for idx, line in enumerate(lines, start=1):
+        stripped = line.lstrip()
+        m_fence = re.match(r"^(`{3,}|~{3,})", stripped)
+        if m_fence:
+            marker = m_fence.group(1)
+            if not fence_char:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+            elif marker[0] == fence_char and len(marker) >= fence_len and stripped[len(marker) :].strip() == "":
+                fence_char = ""
+                fence_len = 0
+                continue
+        if fence_char:
+            continue
         m = re.match(r"^(#{1,4})\s+(.+?)\s*$", line)
         if m:
             headings.append((idx, len(m.group(1)), m.group(2).strip()))
@@ -190,10 +286,19 @@ def _outline_markdown(lines: List[str]) -> List[Dict[str, Any]]:
 def _outline_brace_lang(lines: List[str], lang: str) -> List[Dict[str, Any]]:
     symbols: List[Dict[str, Any]] = []
     n = len(lines)
+    in_block_comment = False
     for idx in range(n):
         line = lines[idx]
         stripped = line.strip()
-        if not stripped or stripped.startswith(("//", "/*", "*", "#")):
+        if in_block_comment:
+            if "*/" in stripped:
+                in_block_comment = False
+            continue
+        if stripped.startswith("/*"):
+            if "*/" not in stripped[2:]:
+                in_block_comment = True
+            continue
+        if not stripped or stripped.startswith(("//", "*", "#")):
             continue
 
         m = _C_LIKE_DECL_RE.match(line)
@@ -214,7 +319,7 @@ def _outline_brace_lang(lines: List[str], lang: str) -> List[Dict[str, Any]]:
                 )
                 continue
             fn_name = m.group(3) or m.group(5)
-            fn_args = (m.group(4) or m.group(6) or "").strip()
+            fn_args = (m.group(4) or m.group(6) or m.group(7) or "").strip()
             if fn_name:
                 end_ln = _find_brace_block_end(lines, idx)
                 symbols.append(
@@ -258,11 +363,21 @@ def _outline_brace_lang(lines: List[str], lang: str) -> List[Dict[str, Any]]:
 def code_outline(path: Path, max_symbols: int = 100) -> Dict[str, Any]:
     target = Path(path)
     if not target.is_file():
-        return {"ok": False, "error": f"File not found: {target}"}
+        return {"ok": False, "reason": "not_found", "error": f"File not found: {target}"}
+    try:
+        size_bytes = target.stat().st_size
+    except OSError as exc:
+        return {"ok": False, "reason": "os_error", "error": str(exc)}
+    if size_bytes > MAX_AST_READ_BYTES:
+        return {
+            "ok": False,
+            "reason": "oversized",
+            "error": f"File exceeds {MAX_AST_READ_BYTES // (1024 * 1024)} MiB AST read limit ({size_bytes:,} bytes).",
+        }
     try:
         raw = target.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "reason": "os_error", "error": str(exc)}
 
     lines = raw.splitlines()
     lang = _EXT_LANG.get(target.suffix.lower(), "text")
@@ -299,12 +414,31 @@ def code_outline(path: Path, max_symbols: int = 100) -> Dict[str, Any]:
         "language": lang,
         "total_lines": len(lines),
         "symbol_count": len(symbols),
+        "truncated": truncated,
         "est_full_tokens": est_full,
         "est_outline_tokens": est_outline,
         "saved_pct": saved_pct,
         "symbols": shown,
         "text": outline_text,
     }
+
+
+def _collect_import_block(raw_lines: List[str], limit_line: int) -> List[str]:
+    imp_lines: List[str] = []
+    scan_end = min(120, max(0, limit_line))
+    idx = 0
+    while idx < scan_end and len(imp_lines) < 35:
+        ln = raw_lines[idx]
+        if _IMPORT_LINE_RE.match(ln):
+            imp_lines.append(f"{idx + 1}: {ln}")
+            balance = (ln.count("(") - ln.count(")")) + (ln.count("{") - ln.count("}"))
+            while balance > 0 and idx + 1 < scan_end and len(imp_lines) < 35:
+                idx += 1
+                cont = raw_lines[idx]
+                imp_lines.append(f"{idx + 1}: {cont}")
+                balance += (cont.count("(") - cont.count(")")) + (cont.count("{") - cont.count("}"))
+        idx += 1
+    return imp_lines
 
 
 def read_symbol(
@@ -315,12 +449,12 @@ def read_symbol(
 ) -> Dict[str, Any]:
     target = Path(path)
     if not target.is_file():
-        return {"ok": False, "error": f"File not found: {target}"}
+        return {"ok": False, "reason": "not_found", "error": f"File not found: {target}"}
     query = (symbol or "").strip()
     if not query:
-        return {"ok": False, "error": "Symbol name is required."}
+        return {"ok": False, "reason": "invalid_query", "error": "Symbol name is required."}
 
-    outline = code_outline(target, max_symbols=500)
+    outline = code_outline(target, max_symbols=5000)
     if not outline.get("ok"):
         return outline
 
@@ -332,9 +466,11 @@ def read_symbol(
 
     if not matches:
         sample = ", ".join(s["qualified_name"] for s in symbols[:12])
+        reason = "truncated" if bool(outline.get("truncated", False)) else "not_found"
         return {
             "ok": False,
-            "error": f"Symbol '{query}' not found in {target.name}. Available: {sample}",
+            "reason": reason,
+            "error": f"Symbol '{query}' not found in {target.name} ({reason}). Available: {sample}",
         }
 
     picked = matches[0]
@@ -354,12 +490,7 @@ def read_symbol(
         parts.append(f"# Other matches: {others}")
 
     if include_imports and start_ln > 1:
-        imp_lines: List[str] = []
-        for idx, ln in enumerate(raw_lines[: min(60, start_ln - 1)], start=1):
-            if _IMPORT_LINE_RE.match(ln):
-                imp_lines.append(f"{idx}: {ln}")
-                if len(imp_lines) >= 20:
-                    break
+        imp_lines = _collect_import_block(raw_lines, start_ln - 1)
         if imp_lines:
             parts.append("## Imports")
             parts.extend(imp_lines)

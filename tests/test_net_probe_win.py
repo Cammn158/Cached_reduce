@@ -1,4 +1,5 @@
 import struct
+import sys
 import time
 import unittest
 
@@ -71,6 +72,7 @@ class TestNetProbeWin(unittest.TestCase):
         self.assertEqual(parsed_ss[0]["bytes_acked"], 9800)
         self.assertEqual(parsed_ss[0]["retrans"], 1)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only live Win32 API test")
     def test_live_process_and_socket_probe_no_crash(self) -> None:
         pw = ProcessWatcher()
         npw = NetProbeWin()

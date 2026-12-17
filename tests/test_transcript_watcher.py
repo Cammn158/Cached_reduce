@@ -4,7 +4,6 @@ import time
 import unittest
 from pathlib import Path
 
-from kv_cache_hud.config import default_antigravity_dir
 from kv_cache_hud.transcript_watcher import (
     TranscriptWatcher,
     parse_iso_timestamp,
@@ -126,22 +125,57 @@ class TestTranscriptWatcher(unittest.TestCase):
             self.assertTrue(ledger.steps[2].is_cache_miss)
             self.assertEqual(ledger.steps[2].miss_reason, "MODEL_CHANGE")
 
-    def test_read_real_antigravity_brain_directory(self) -> None:
-        agy = default_antigravity_dir()
-        if not (agy / "brain").exists():
-            self.skipTest("Antigravity brain directory not present")
-        watcher = TranscriptWatcher(agy)
-        watcher.poll(time.time(), force_db=True)
-        self.assertGreater(len(watcher.sessions), 0)
-        # Verify current conversation ground truth if present
-        cur = watcher.sessions.get("092ba3b4-3f73-4fea-acdf-fd0b55e7bc01")
-        if cur:
-            self.assertGreaterEqual(len(cur.steps), 4)
+    def test_synthetic_multi_turn_token_accounting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agy = Path(tmp)
+            sid = "synthetic-multi-turn-001"
+            tpath = agy / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            _write_jsonl(
+                tpath,
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": "2026-11-19T04:00:00Z",
+                        "input_tokens": 10000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 400,
+                    },
+                    {
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": "2026-11-19T04:00:25Z",
+                        "input_tokens": 2500,
+                        "cache_read_tokens": 10400,
+                        "output_tokens": 600,
+                    },
+                    {
+                        "step_index": 7,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": "2026-11-19T04:07:00Z",
+                        "input_tokens": 27538,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 2589,
+                    },
+                ],
+            )
+            watcher = TranscriptWatcher(agy, ttl_seconds=300.0)
+            watcher.poll(time.time(), force_db=True)
+            self.assertIn(sid, watcher.sessions)
+            cur = watcher.sessions[sid]
+            self.assertEqual(len(cur.steps), 3)
             step7 = next((s for s in cur.steps if s.step_index == 7), None)
-            if step7:
-                self.assertEqual(step7.input_tokens, 27538)
-                self.assertEqual(step7.cache_read_tokens, 0)
-                self.assertEqual(step7.output_tokens, 2589)
+            self.assertIsNotNone(step7)
+            assert step7 is not None
+            self.assertEqual(step7.input_tokens, 27538)
+            self.assertEqual(step7.cache_read_tokens, 0)
+            self.assertEqual(step7.output_tokens, 2589)
+            self.assertTrue(step7.is_cache_miss)
+            self.assertEqual(step7.miss_reason, "TTL_TIMEOUT")
 
     def test_workspace_parse_subagent_checklist_and_safe_delete(self) -> None:
         ws_path, proj = parse_workspace_uri('["file:///d%3A/01_Workspace/Personal_Dev/Tool_bayba"]')

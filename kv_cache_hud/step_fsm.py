@@ -13,6 +13,7 @@ PHASE_DISPATCH = "DISPATCH_COMMIT"
 
 CONTROL_FRAME_FILTER_BYTES = 320
 UPLOAD_TRIGGER_BYTES = 1024
+TOOL_IDLE_TIMEOUT_S = 30.0
 
 
 def _percentile(sorted_vals: List[float], pct: float) -> float:
@@ -44,6 +45,8 @@ def build_latency_profile(steps: List[StepRecord]) -> Dict[str, Any]:
             "p50_s": 0.0,
             "p95_s": 0.0,
             "avg_ttfb_s": 0.0,
+            "avg_thinking_gen_s": 0.0,
+            "avg_tok_per_s": 0.0,
             "last_tok_per_s": 0.0,
             "hit_avg_s": 0.0,
             "miss_avg_s": 0.0,
@@ -60,6 +63,8 @@ def build_latency_profile(steps: List[StepRecord]) -> Dict[str, Any]:
 
     totals = sorted(s.total_latency_s for s in steps)
     ttfbs = [s.ttfb_s for s in steps if s.ttfb_s > 0]
+    gens = [s.thinking_gen_s for s in steps if s.thinking_gen_s > 0]
+    speeds = [s.tok_per_s for s in steps if s.tok_per_s > 0]
     hits = [s.total_latency_s for s in steps if not s.is_cache_miss]
     misses = [s.total_latency_s for s in steps if s.is_cache_miss]
     last = steps[-1]
@@ -69,6 +74,8 @@ def build_latency_profile(steps: List[StepRecord]) -> Dict[str, Any]:
         "p50_s": round(_percentile(totals, 0.50), 1),
         "p95_s": round(_percentile(totals, 0.95), 1),
         "avg_ttfb_s": round(sum(ttfbs) / len(ttfbs), 1) if ttfbs else 0.0,
+        "avg_thinking_gen_s": round(sum(gens) / len(gens), 1) if gens else 0.0,
+        "avg_tok_per_s": round(sum(speeds) / len(speeds), 1) if speeds else 0.0,
         "last_tok_per_s": round(last.tok_per_s, 1),
         "hit_avg_s": round(sum(hits) / len(hits), 1) if hits else 0.0,
         "miss_avg_s": round(sum(misses) / len(misses), 1) if misses else 0.0,
@@ -131,6 +138,7 @@ class StepLifecycleFSM:
         return st
 
     def _empty_output(self, net_snap: Dict[str, object]) -> Dict[str, object]:
+        estats = bool(net_snap.get("estats_enabled", False))
         return {
             "phase": PHASE_IDLE,
             "phase_elapsed_s": 0.0,
@@ -147,6 +155,11 @@ class StepLifecycleFSM:
             "stream_bytes": 0,
             "endpoint_ip": str(net_snap.get("active_remote_ip", "")),
             "dispatch_active": False,
+            "transcript_phase": PHASE_IDLE,
+            "transcript_last_event_ts": 0.0,
+            "inferred_network_phase": PHASE_IDLE if estats else "unavailable",
+            "telemetry_confidence": "kernel_estats" if estats else "transcript_only",
+            "net_attribution": str(net_snap.get("net_attribution") or ("single_session" if estats else "unavailable")),
         }
 
     def update(
@@ -187,15 +200,18 @@ class StepLifecycleFSM:
             for idx, rec in enumerate(new_steps):
                 is_last = idx == len(new_steps) - 1
                 if is_last and st.phase in (PHASE_UPLOAD_TTFB, PHASE_THINKING):
-                    if st.ttfb_elapsed_s > 0:
-                        rec.ttfb_s = st.ttfb_elapsed_s
-                    if st.thinking_elapsed_s > 0:
-                        rec.thinking_gen_s = st.thinking_elapsed_s
-                        rec.tok_per_s = (
-                            rec.output_tokens / rec.thinking_gen_s
-                            if rec.thinking_gen_s >= 0.2 and rec.output_tokens > 0
-                            else 0.0
-                        )
+                    measured_ttfb = max(0.0, float(st.ttfb_elapsed_s))
+                    measured_gen = max(0.0, float(st.thinking_elapsed_s))
+                    rec.ttfb_s = measured_ttfb
+                    if measured_gen > 0.0:
+                        rec.thinking_gen_s = measured_gen
+                    else:
+                        rec.thinking_gen_s = max(0.0, float(rec.thinking_gen_s) - measured_ttfb)
+                    rec.tok_per_s = (
+                        rec.output_tokens / rec.thinking_gen_s
+                        if rec.thinking_gen_s >= 0.2 and rec.output_tokens > 0
+                        else 0.0
+                    )
                     if st.tool_elapsed_s > 0:
                         rec.tool_local_s = st.tool_elapsed_s
                     rec.total_latency_s = max(
@@ -268,6 +284,16 @@ class StepLifecycleFSM:
                     st.acked_bytes_accum = delta_acked
                     st.saw_upload_bytes = delta_out > 0
                     st.ack_confirmed = False
+                elif (
+                    not is_running
+                    and not hook_tools
+                    and not proc_tools
+                    and ledger.pending_hint != "TOOL_LOCAL"
+                    and st.tool_elapsed_s >= TOOL_IDLE_TIMEOUT_S
+                ):
+                    st.phase = PHASE_IDLE
+                    st.phase_started_ts = now
+                    st.active_tools = []
 
             elif st.phase == PHASE_UPLOAD_TTFB:
                 st.ttfb_elapsed_s = max(0.0, now - st.phase_started_ts)
@@ -285,15 +311,16 @@ class StepLifecycleFSM:
                         )
                     ) or (ledger.pending_hint == "WAITING_TPU" and st.acked_bytes_accum > 0):
                         st.ack_confirmed = True
-                elif st.ttfb_elapsed_s >= 0.25 and (st.saw_upload_bytes or ledger.pending_hint == "WAITING_TPU"):
-                    st.ack_confirmed = True
+                else:
+                    st.ack_confirmed = False
 
                 if delta_in > CONTROL_FRAME_FILTER_BYTES:
                     st.phase = PHASE_THINKING
                     st.phase_started_ts = now
                     st.thinking_elapsed_s = 0.0
                     st.stream_bytes_accum = delta_in
-                    st.ack_confirmed = True
+                    if estats:
+                        st.ack_confirmed = True
                 elif not is_running and ledger.pending_hint == "IDLE" and st.ttfb_elapsed_s > 5.0:
                     st.phase = PHASE_IDLE
                     st.phase_started_ts = now
@@ -326,6 +353,22 @@ class StepLifecycleFSM:
             else 0.0
         )
 
+        transcript_phase = (
+            PHASE_TOOL
+            if (ledger.pending_hint == "TOOL_LOCAL" or bool(hook_tools))
+            else (
+                PHASE_UPLOAD_TTFB
+                if (ledger.pending_hint == "WAITING_TPU" and is_running)
+                else PHASE_IDLE
+            )
+        )
+        telemetry_confidence = (
+            "kernel_estats"
+            if estats
+            else ("hooks_and_transcript" if (hook_tools or hook_tool_end_ts > 0.0) else "transcript_only")
+        )
+        net_attribution = str(net_snap.get("net_attribution") or ("single_session" if estats else "unavailable"))
+
         return {
             "phase": st.phase,
             "phase_elapsed_s": round(phase_elapsed, 1),
@@ -342,6 +385,11 @@ class StepLifecycleFSM:
             "stream_bytes": st.stream_bytes_accum,
             "endpoint_ip": st.last_endpoint_ip,
             "dispatch_active": now < st.dispatch_flash_until,
+            "transcript_phase": transcript_phase,
+            "transcript_last_event_ts": round(float(ledger.last_event_ts or ledger.last_touch_ts or 0.0), 3),
+            "inferred_network_phase": st.phase if estats else "unavailable",
+            "telemetry_confidence": telemetry_confidence,
+            "net_attribution": net_attribution,
         }
 
     def update_all(
@@ -358,26 +406,48 @@ class StepLifecycleFSM:
             if stale_sid not in sessions:
                 self.states.pop(stale_sid, None)
 
+        estats = bool(net_snap.get("estats_enabled", False))
+        signals_map = hook_signals_by_sid or {}
+        running_count = sum(
+            1
+            for sid, l in sessions.items()
+            if (
+                l.not_fully_idle
+                or l.db_status == "CASCADE_RUN_STATUS_RUNNING"
+                or bool((signals_map.get(sid) or {}).get("active_hook_tools"))
+            )
+        )
+        multi_running = running_count > 1
+
         zero_net: Dict[str, object] = {
             "delta_out_bytes": 0,
             "delta_in_bytes": 0,
             "delta_acked_bytes": 0,
-            "estats_enabled": bool(net_snap.get("estats_enabled", False)),
+            "estats_enabled": estats,
             "ack_pending": False,
             "active_remote_ip": str(net_snap.get("active_remote_ip", "")),
             "endpoint_switched": False,
+            "net_attribution": "ambiguous_multi_session" if multi_running else ("single_session" if estats else "unavailable"),
         }
         empty_proc: Dict[str, object] = {"active_tool_procs": []}
-        signals_map = hook_signals_by_sid or {}
 
         results: Dict[str, Dict[str, object]] = {}
         for sid, ledger in sessions.items():
             new_steps = updated_steps.get(sid, [])
-            is_running = ledger.not_fully_idle or ledger.db_status == "CASCADE_RUN_STATUS_RUNNING"
-            if sid == active_sid:
-                s_net, s_proc = net_snap, proc_info
+            is_running = (
+                ledger.not_fully_idle
+                or ledger.db_status == "CASCADE_RUN_STATUS_RUNNING"
+                or bool((signals_map.get(sid) or {}).get("active_hook_tools"))
+            )
+            if multi_running:
+                s_net = zero_net
+                s_proc = proc_info if sid == active_sid else empty_proc
+            elif sid == active_sid:
+                s_net = {**net_snap, "net_attribution": "single_session" if estats else "unavailable"}
+                s_proc = proc_info
             elif is_running:
-                s_net, s_proc = net_snap, empty_proc
+                s_net = {**net_snap, "net_attribution": "single_session" if estats else "unavailable"}
+                s_proc = empty_proc
             else:
                 s_net, s_proc = zero_net, empty_proc
             results[sid] = self.update(

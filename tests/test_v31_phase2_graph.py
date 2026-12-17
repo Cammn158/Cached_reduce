@@ -114,6 +114,7 @@ class TestPhase2CodeGraph(unittest.TestCase):
                 attach_git_status=False,
                 attach_symbols=True,
                 target_files=[str(ws / "pkg" / "core.py")],
+                data_dir=root / "data",
             )
             self.assertTrue(compiled["ok"])
             self.assertIn("Impact callers", compiled["compiled_prompt"])
@@ -121,8 +122,11 @@ class TestPhase2CodeGraph(unittest.TestCase):
 
     def test_install_plugin_includes_debugging_lite_skill(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            dest = Path(td) / "plugin_out"
-            install_plugin(target_dir=dest, skip_ui_build=True)
+            root = Path(td)
+            fake_html = root / "app.html"
+            fake_html.write_text("<!doctype html><html><body>OK</body></html>", encoding="utf-8")
+            dest = root / "plugin_out"
+            install_plugin(target_dir=dest, app_html_path=fake_html)
             dbg_skill = dest / "skills" / "systematic-debugging-lite" / "SKILL.md"
             self.assertTrue(dbg_skill.is_file())
             txt = dbg_skill.read_text(encoding="utf-8")

@@ -21,12 +21,36 @@ export function DefenseTab({ state, initialSection = "", onNotify, onGenerateRul
   const shadow = custom.shadow_tax || {};
   const tier = state?.tier_advisor || {};
   const network = state?.network || {};
+  const netDiag = state?.guardian?.network_diagnosis || {};
   const settings = state?.settings || {};
 
   const [openAcc, setOpenAcc] = useState(initialSection === "network" ? "network" : "shadow");
   const [sandboxText, setSandboxText] = useState("");
   const [sandboxRes, setSandboxRes] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [pendingKaAction, setPendingKaAction] = useState("");
+
+  const cfgSyncKey = JSON.stringify({
+    mode: cfg.mode,
+    bloat_read_max_lines: cfg.bloat_read_max_lines,
+    bloat_file_kb_threshold: cfg.bloat_file_kb_threshold,
+    cmd_diet_max_lines: cfg.cmd_diet_max_lines,
+    dup_read_window_s: cfg.dup_read_window_s,
+    task_max_tool_calls: cfg.task_max_tool_calls,
+    task_max_fresh_tokens: cfg.task_max_fresh_tokens,
+    cold_cache_min_tokens: cfg.cold_cache_min_tokens,
+    pre_swarm_hygiene_enabled: cfg.pre_swarm_hygiene_enabled,
+    pre_swarm_hygiene_tokens: cfg.pre_swarm_hygiene_tokens,
+    doom_loop_threshold: cfg.doom_loop_threshold,
+    session_skeleton_enabled: cfg.session_skeleton_enabled,
+    stop_verify_strict_continue: cfg.stop_verify_strict_continue,
+    block_secrets: cfg.block_secrets,
+    block_aup_hard: cfg.block_aup_hard,
+    auto_strict_anthropic: cfg.auto_strict_anthropic,
+    custom_block_terms: cfg.custom_block_terms,
+    custom_warn_terms: cfg.custom_warn_terms,
+    allowlist_terms: cfg.allowlist_terms,
+  });
 
   // Local editable thresholds synced when config changes.
   const [draftCfg, setDraftCfg] = useState({});
@@ -52,16 +76,7 @@ export function DefenseTab({ state, initialSection = "", onNotify, onGenerateRul
       custom_warn_terms: (cfg.custom_warn_terms || []).join(", "),
       allowlist_terms: (cfg.allowlist_terms || []).join(", "),
     });
-  }, [
-    cfg.mode,
-    cfg.bloat_read_max_lines,
-    cfg.cmd_diet_max_lines,
-    cfg.task_max_tool_calls,
-    cfg.cold_cache_min_tokens,
-    cfg.doom_loop_threshold,
-    cfg.pre_swarm_hygiene_enabled,
-    cfg.stop_verify_strict_continue,
-  ]);
+  }, [cfgSyncKey]);
 
   useEffect(() => {
     if (initialSection === "network") setOpenAcc("network");
@@ -69,7 +84,11 @@ export function DefenseTab({ state, initialSection = "", onNotify, onGenerateRul
 
   const toggleShield = async (key) => {
     const nextVal = !Boolean(cfg[key]);
-    const res = await apiPost("/api/filter_rules", { [key]: nextVal });
+    const payload = { [key]: nextVal };
+    if (!nextVal && (key === "master_enabled" || key === "block_secrets" || key === "block_aup_hard")) {
+      payload.confirm_disable_security = true;
+    }
+    const res = await apiPost("/api/filter_rules", payload);
     if (res?.ok) onNotify?.(`${key}: ${nextVal ? "BẬT" : "TẮT"}`);
   };
 
@@ -83,6 +102,7 @@ export function DefenseTab({ state, initialSection = "", onNotify, onGenerateRul
           .filter(Boolean);
       const payload = {
         ...draftCfg,
+        confirm_disable_security: true,
         custom_block_terms: splitList(draftCfg.custom_block_terms),
         custom_warn_terms: splitList(draftCfg.custom_warn_terms),
         allowlist_terms: splitList(draftCfg.allowlist_terms),
@@ -106,7 +126,11 @@ export function DefenseTab({ state, initialSection = "", onNotify, onGenerateRul
   };
 
   const toggleKeepAlive = async (enable) => {
-    const res = await apiPost(enable ? "/api/keepalive/enable" : "/api/keepalive/restore", { elevate_uac: true });
+    setPendingKaAction("");
+    const res = await apiPost(enable ? "/api/keepalive/enable" : "/api/keepalive/restore", {
+      elevate_uac: true,
+      confirm: true,
+    });
     onNotify?.(res?.message || (res?.ok ? "Đã cập nhật TCP Keep-Alive." : res?.error || "Thao tác thất bại."));
   };
 
@@ -232,7 +256,9 @@ export function DefenseTab({ state, initialSection = "", onNotify, onGenerateRul
               <div className="ks-barlist">
                 {mcpBreak.slice(0, 6).map((m) => (
                   <div key={m.server} className="ks-barlist-row">
-                    <span className="ks-truncate">{m.server} ({m.tool_count} tools)</span>
+                    <span className="ks-truncate">
+                      {m.server} ({m.tool_count} tools · {m.loading_mode || "lazy"})
+                    </span>
                     <span className="ks-mono ks-xs">{fmtTok(m.est_tokens)} tok</span>
                   </div>
                 ))}
@@ -259,14 +285,27 @@ export function DefenseTab({ state, initialSection = "", onNotify, onGenerateRul
 
             <div className="ks-net-controls">
               <div className="ks-xs">
-                Windows Keep-Alive: <strong>{kaWin.label || "Chưa rõ"}</strong> · Kết nối :443:{" "}
+                Windows Keep-Alive: <strong>{kaWin.label || "Chưa rõ"}</strong>
+                {kaWin.raw_interval_ms != null ? ` (Interval ${kaWin.raw_interval_ms}ms)` : ""} · Kết nối :443:{" "}
                 <strong>{sockets.length}</strong>
+                {netDiag.detail ? ` · ${netDiag.detail}` : netDiag.label ? ` · ${netDiag.label}` : ""}
+              </div>
+              <div className="ks-xs ks-muted">
+                Lưu ý Win 10/11: Ghi vào HKLM toàn máy, chỉ áp dụng cho socket bật <code>SO_KEEPALIVE</code> và cần khởi động lại Windows để hiệu lực đầy đủ.
               </div>
               <div className="ks-btn-row">
-                <button type="button" className="ks-btn ks-btn-primary ks-btn-xs" onClick={() => toggleKeepAlive(true)}>
+                <button
+                  type="button"
+                  className="ks-btn ks-btn-primary ks-btn-xs"
+                  onClick={() => setPendingKaAction("enable")}
+                >
                   Bật Keep-Alive 15s
                 </button>
-                <button type="button" className="ks-btn ks-btn-ghost ks-btn-xs" onClick={() => toggleKeepAlive(false)}>
+                <button
+                  type="button"
+                  className="ks-btn ks-btn-ghost ks-btn-xs"
+                  onClick={() => setPendingKaAction("restore")}
+                >
                   Mặc định
                 </button>
                 <button
@@ -281,6 +320,36 @@ export function DefenseTab({ state, initialSection = "", onNotify, onGenerateRul
                   <span>Thử chuông</span>
                 </button>
               </div>
+              {pendingKaAction && (
+                <div className="ks-finding is-warn">
+                  <div className="ks-finding-head">
+                    <strong>
+                      {pendingKaAction === "enable"
+                        ? "Xác nhận ghi HKLM KeepAliveTime=15000ms & KeepAliveInterval=5000ms?"
+                        : "Xác nhận khôi phục Keep-Alive Registry HKLM về cấu hình ban đầu?"}
+                    </strong>
+                  </div>
+                  <p className="ks-xs ks-muted">
+                    Tác động HKLM toàn máy (socket có SO_KEEPALIVE), sẽ bật hộp thoại UAC Administrator và cần reboot Windows 10/11.
+                  </p>
+                  <div className="ks-btn-row">
+                    <button
+                      type="button"
+                      className="ks-btn ks-btn-primary ks-btn-xs"
+                      onClick={() => toggleKeepAlive(pendingKaAction === "enable")}
+                    >
+                      Xác nhận & Nâng UAC
+                    </button>
+                    <button
+                      type="button"
+                      className="ks-btn ks-btn-ghost ks-btn-xs"
+                      onClick={() => setPendingKaAction("")}
+                    >
+                      Hủy
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="ks-form-grid">

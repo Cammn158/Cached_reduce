@@ -5,6 +5,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import { render } from "preact";
+import pkg from "./package.json";
 import { App } from "./src/App.jsx";
 
 function toFileUri(rawPath) {
@@ -17,7 +18,7 @@ function toFileUri(rawPath) {
   return `file://${encodeURI(cleaned.startsWith("/") ? cleaned : `/${cleaned}`)}`;
 }
 
-const mcp = new McpApp({ name: "KenShield Defender", version: "3.1.0" }, {});
+const mcp = new McpApp({ name: "KenShield Defender", version: pkg.version }, {});
 const stateListeners = [];
 let pendingInitialState = null;
 

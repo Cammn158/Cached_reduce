@@ -24,13 +24,22 @@ class TestQuotaGuardian(unittest.TestCase):
         self.assertEqual(classify_cache_miss(50000, 0, 40.0, False, False), "CONTEXT_TRUNCATION_OR_RESET")
 
     def test_network_diagnosis_blackhole_vs_healthy(self) -> None:
+        unavail = diagnose_network_health(
+            PHASE_THINKING, 65.0, {"estats_enabled": False, "established_count": 0, "stalled_socket_count": 0}
+        )
+        self.assertEqual(unavail["status"], "UNAVAILABLE_USER_MODE")
+
         stall = diagnose_network_health(
-            PHASE_THINKING, 65.0, {"established_count": 1, "stalled_socket_count": 0, "retrans_delta": 6, "smoothed_rtt_ms": 40}
+            PHASE_THINKING,
+            65.0,
+            {"estats_enabled": True, "established_count": 1, "stalled_socket_count": 0, "retrans_delta": 6, "smoothed_rtt_ms": 40},
         )
         self.assertEqual(stall["status"], "NETWORK_STALL_SUSPECTED")
 
         healthy = diagnose_network_health(
-            PHASE_THINKING, 120.0, {"established_count": 3, "stalled_socket_count": 0, "retrans_delta": 0, "smoothed_rtt_ms": 25}
+            PHASE_THINKING,
+            120.0,
+            {"estats_enabled": True, "established_count": 3, "stalled_socket_count": 0, "retrans_delta": 0, "smoothed_rtt_ms": 25},
         )
         self.assertEqual(healthy["status"], "HEALTHY_TPU_THINKING")
 
@@ -127,23 +136,34 @@ class TestQuotaGuardian(unittest.TestCase):
         ledger.last_touch_ts = 1285.0
         tracker.record_live_updates({"s-save": ledger}, {"s-save": [s2]}, guardian, settings)
         snap = tracker.to_dict(settings)
-        self.assertEqual(snap["run_live_cache_tokens"], 48000)
+        self.assertEqual(snap["observed_cache_read_tokens"]["run"], 48000)
+        self.assertFalse(snap["observed_cache_read_tokens"]["claimed_as_kenshield_savings"])
         self.assertEqual(snap["run_guard_rescued_tokens"], 48000)
+        self.assertEqual(snap["guard_event_metrics"]["ttl_warning_followup_tokens"]["tokens"], 48000)
         self.assertEqual(snap["run_total_saved_tokens"], 48000)
         self.assertEqual(snap["lifetime_saved_tokens"], 48000)
 
-        # Expired session + copy handoff claims cut-loss once without duplicating on repeat click
+        # Expired session + copy handoff claims modeled cut-loss once (subtracting shadow tax) and persists cycle key.
         handoff_md = "x" * 1600
-        claimed1 = tracker.record_handoff_cutloss(ledger, handoff_md, 1600.0, 300.0, settings)
-        claimed2 = tracker.record_handoff_cutloss(ledger, handoff_md, 1605.0, 300.0, settings)
-        self.assertEqual(claimed1, 50000 - 400)
+        claimed1 = tracker.record_handoff_rescue(
+            ledger, handoff_md, 1600.0, 300.0, settings, shadow_tax_tokens=1200, confirmed=True
+        )
+        claimed2 = tracker.record_handoff_rescue(
+            ledger, handoff_md, 1605.0, 300.0, settings, shadow_tax_tokens=1200, confirmed=True
+        )
+        expected_handoff = 50000 - 400 - 1200
+        self.assertEqual(claimed1, expected_handoff)
         self.assertEqual(claimed2, 0)
-        self.assertEqual(tracker.to_dict(settings)["run_total_saved_tokens"], 48000 + 49600)
+        snap_after = tracker.to_dict(settings)
+        self.assertEqual(snap_after["modeled_handoff_opportunity_tokens"]["lifetime"], expected_handoff)
+        self.assertEqual(snap_after["run_total_saved_tokens"], 48000 + expected_handoff)
+        self.assertIn("s-save:1285", settings.claimed_handoff_cycles)
 
         tracker.reset(1610.0, settings)
         snap_reset = tracker.to_dict(settings)
         self.assertEqual(snap_reset["run_total_saved_tokens"], 0)
         self.assertEqual(snap_reset["lifetime_saved_tokens"], 0)
+        self.assertEqual(settings.claimed_handoff_cycles, [])
 
     def test_evaluate_all_alerts_background_warm_session_and_skips_ancient(self) -> None:
         guardian = QuotaGuardian(enable_os_toast=False)

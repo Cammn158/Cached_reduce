@@ -3,12 +3,29 @@ from __future__ import annotations
 import subprocess
 import sys
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
+from xml.sax.saxutils import escape as xml_escape
 
 from .config import HudSettings
 from .step_fsm import PHASE_THINKING, PHASE_TOOL, PHASE_UPLOAD_TTFB
 from .transcript_watcher import SessionLedger
+
+WIN10_POWERSHELL_AUMID = (
+    r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+)
+TTL_BASIS_NOTE = "configurable_heuristic_not_tpu_hbm_telemetry"
+
+
+def _bounded_od_add(od: OrderedDict[str, Any], key: Any, value: Any = True, max_size: int = 400) -> None:
+    if key in od:
+        od.move_to_end(key)
+        od[key] = value
+        return
+    od[key] = value
+    while len(od) > max_size:
+        od.popitem(last=False)
 
 _SWARM_TOOL_NAMES = {
     "swarm",
@@ -109,31 +126,44 @@ def diagnose_network_health(phase: str, total_tpu_wait_s: float, net_snap: Dict[
     if phase not in (PHASE_UPLOAD_TTFB, PHASE_THINKING) or total_tpu_wait_s < 45.0:
         return {"status": "NORMAL", "detail": ""}
 
+    if not bool(net_snap.get("estats_enabled", False)):
+        return {
+            "status": "UNAVAILABLE_USER_MODE",
+            "detail": (
+                "Chế độ User thường không đọc được EStats TCP kernel trên Windows "
+                "(không đánh giá được stall socket nếu không chạy quyền Administrator)."
+            ),
+        }
+
     estab = int(net_snap.get("established_count", 0))
     stalled = int(net_snap.get("stalled_socket_count", 0))
     retrans_delta = int(net_snap.get("retrans_delta", 0))
+    retrans_window = int(net_snap.get("retrans_window_10s", retrans_delta))
     rtt_ms = float(net_snap.get("smoothed_rtt_ms", 0.0))
 
-    if estab == 0 or stalled > 0 or retrans_delta >= 5 or rtt_ms >= 1500.0:
+    if estab == 0 or stalled > 0 or retrans_window >= 5 or rtt_ms >= 1500.0:
         return {
             "status": "NETWORK_STALL_SUSPECTED",
             "detail": (
                 f"Phát hiện dấu hiệu đứt/nghẽn TCP cục bộ (Estab={estab}, Stalled={stalled}, "
-                f"Retrans+={retrans_delta}, RTT={rtt_ms:.0f}ms). Cân nhắc hủy và gửi lại trước khi hết TTL 5p."
+                f"Retrans 10s={retrans_window}, RTT={rtt_ms:.0f}ms). Cân nhắc hủy và gửi lại trước khi hết TTL cấu hình."
             ),
         }
     return {
         "status": "HEALTHY_TPU_THINKING",
         "detail": (
-            f"Đường truyền ổn định (Estab={estab}, RTT={rtt_ms:.0f}ms, không nghẽn socket) — "
-            "Google TPU đang suy luận thật, giữ kết nối để tránh mất token đã tính."
+            f"Không phát hiện bất thường TCP cục bộ (Estab={estab}, RTT={rtt_ms:.0f}ms, Retrans 10s={retrans_window}) — "
+            "trạng thái TPU từ xa không quan sát trực tiếp được."
         ),
     }
 
 
 def send_windows_toast(title: str, body: str) -> bool:
-    safe_title = title.replace("'", "''")
-    safe_body = body.replace("'", "''")
+    if sys.platform != "win32":
+        return False
+    safe_title = xml_escape(str(title or "")).replace("'", "''")
+    safe_body = xml_escape(str(body or "")).replace("'", "''")
+    safe_aumid = WIN10_POWERSHELL_AUMID.replace("'", "''")
     ps_script = (
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
         "$tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
@@ -142,7 +172,7 @@ def send_windows_toast(title: str, body: str) -> bool:
         f"$nodes.Item(0).AppendChild($tpl.CreateTextNode('{safe_title}')) > $null; "
         f"$nodes.Item(1).AppendChild($tpl.CreateTextNode('{safe_body}')) > $null; "
         "$toast = [Windows.UI.Notifications.ToastNotification]::new($tpl); "
-        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('KV Cache HUD').Show($toast)"
+        f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{safe_aumid}').Show($toast)"
     )
     try:
         subprocess.Popen(
@@ -159,17 +189,19 @@ def send_windows_toast(title: str, body: str) -> bool:
 class QuotaGuardian:
     def __init__(self, enable_os_toast: bool = True) -> None:
         self.enable_os_toast = enable_os_toast
-        self._alerted_milestones: Dict[str, Set[int]] = {}
-        self._seen_warm_cycles: Set[str] = set()
-        self._claimed_rescues: Set[str] = set()
+        self._alerted_milestones: OrderedDict[str, Set[int]] = OrderedDict()
+        self._seen_warm_cycles: OrderedDict[str, bool] = OrderedDict()
+        self._claimed_rescues: OrderedDict[str, bool] = OrderedDict()
         self._recent_alerts: List[Dict[str, Any]] = []
+        self._initialized: bool = False
 
     def _evict_if_needed(self) -> None:
-        if len(self._alerted_milestones) > 200:
-            for old_key in list(self._alerted_milestones.keys())[:50]:
-                self._alerted_milestones.pop(old_key, None)
-        if len(self._seen_warm_cycles) > 300:
-            self._seen_warm_cycles = set(list(self._seen_warm_cycles)[-150:])
+        while len(self._alerted_milestones) > 250:
+            self._alerted_milestones.popitem(last=False)
+        while len(self._seen_warm_cycles) > 400:
+            self._seen_warm_cycles.popitem(last=False)
+        while len(self._claimed_rescues) > 250:
+            self._claimed_rescues.popitem(last=False)
 
     def consume_cycle_rescue(self, session_id: str, prev_touch_ts: float) -> bool:
         cycle_key = f"{session_id}:{int(prev_touch_ts)}"
@@ -178,9 +210,7 @@ class QuotaGuardian:
         milestones = self._alerted_milestones.get(cycle_key)
         if not milestones or not (milestones & {90, 30}):
             return False
-        if len(self._claimed_rescues) >= 200:
-            self._claimed_rescues.clear()
-        self._claimed_rescues.add(cycle_key)
+        _bounded_od_add(self._claimed_rescues, cycle_key, True, max_size=250)
         return True
 
     def _check_session_guard(
@@ -217,12 +247,17 @@ class QuotaGuardian:
         cycle_key = f"{ledger.session_id}:{int(ledger.last_touch_ts)}"
         self._evict_if_needed()
         if ttl > 0.0:
-            self._seen_warm_cycles.add(cycle_key)
+            _bounded_od_add(self._seen_warm_cycles, cycle_key, True, max_size=400)
 
         if _is_session_alert_suppressed(ledger, fsm_out=fsm_out, active_children_count=active_children_count):
             return guard_active, guard_reason, None
 
-        fired = self._alerted_milestones.setdefault(cycle_key, set())
+        if cycle_key in self._alerted_milestones:
+            self._alerted_milestones.move_to_end(cycle_key)
+            fired = self._alerted_milestones[cycle_key]
+        else:
+            fired = set()
+            self._alerted_milestones[cycle_key] = fired
         session_title = alias or ledger.title or ledger.agent_name or ledger.session_id[:12]
         project_name = ledger.project_name or ""
         prefix = f"[{project_name} · {session_title}] " if project_name and project_name != "Chưa gắn dự án" else f"[{session_title}] "
@@ -236,21 +271,24 @@ class QuotaGuardian:
             if allow_expired_alert:
                 milestone = 0
                 level = "CRITICAL"
-                title = f"{prefix}KV Cache {current_context // 1000}k đã hết hạn"
+                title = f"{prefix}KV Cache {current_context // 1000}k ước tính đã hết TTL"
                 msg = (
-                    f"TTL 5 phút đã về 00:00. Gửi tin nhắn mới sẽ nạp lại {current_context:,} Fresh token. "
+                    f"TTL cấu hình ({int(settings.ttl_seconds)}s) đã về 00:00. Tin nhắn mới có thể nạp lại {current_context:,} Fresh token. "
                     "Dùng Handoff để mở phiên gọn nhẹ."
                 )
+            else:
+                # Startup pre-expired sessions are silenced so they never emit CRITICAL alert storms.
+                fired.add(0)
         elif 0.0 < ttl <= 30.0 and 30 not in fired:
             milestone = 30
             level = "WARNING"
-            title = f"{prefix}Còn {int(ttl)}s trước khi rớt {current_context // 1000}k Cache"
-            msg = "Gửi bước tiếp theo để làm mới bộ đếm 5 phút trên TPU."
+            title = f"{prefix}Còn {int(ttl)}s theo bộ đếm TTL {current_context // 1000}k Cache"
+            msg = "Gửi bước tiếp theo để reset đồng hồ TTL cấu hình."
         elif 30.0 < ttl <= 90.0 and 90 not in fired:
             milestone = 90
             level = "INFO"
-            title = f"{prefix}Cache đang nguội — còn {int(ttl)}s"
-            msg = f"Đang giữ {current_context:,} token trên TPU HBM."
+            title = f"{prefix}Bộ đếm TTL đang nguội — còn {int(ttl)}s"
+            msg = f"Ước tính {current_context:,} token theo bộ đếm heuristic ({int(settings.ttl_seconds)}s)."
 
         if milestone is None:
             return guard_active, guard_reason, None
@@ -311,6 +349,7 @@ class QuotaGuardian:
             "guard_mode": settings.guard_mode,
             "auto_guard_tokens": settings.auto_guard_tokens,
             "guard_reason": guard_reason,
+            "ttl_basis": TTL_BASIS_NOTE,
             "break_even_loss_tokens": current_context if ttl <= 0.0 else 0,
             "potential_loss_tokens": current_context,
             "network_diagnosis": net_diag,
@@ -328,6 +367,8 @@ class QuotaGuardian:
         settings: HudSettings,
         aliases: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
+        is_startup_pass = not self._initialized
+        self._initialized = True
         aliases = aliases or {}
         active_ledger = sessions.get(active_sid) if active_sid else None
         active_fsm = fsm_by_sid.get(active_sid, {}) if active_sid else {}
@@ -370,7 +411,9 @@ class QuotaGuardian:
                 ledger.last_touch_ts > 0
                 and (now - ledger.last_touch_ts) <= (settings.ttl_seconds + 120.0)
             )
-            allow_expired = (cycle_key in self._seen_warm_cycles) or recently_expired
+            allow_expired = False if (is_startup_pass and ttl <= 0.0) else (
+                (cycle_key in self._seen_warm_cycles) or recently_expired
+            )
 
             g_active, g_reason, alert = self._check_session_guard(
                 now=now,
@@ -407,6 +450,7 @@ class QuotaGuardian:
             "guard_mode": settings.guard_mode,
             "auto_guard_tokens": settings.auto_guard_tokens,
             "guard_reason": active_guard_reason,
+            "ttl_basis": TTL_BASIS_NOTE,
             "break_even_loss_tokens": active_ctx if active_ttl <= 0.0 else 0,
             "potential_loss_tokens": at_risk_context or active_ctx,
             "network_diagnosis": net_diag,
@@ -442,11 +486,16 @@ class QuotaGuardian:
 @dataclass
 class SavingsTracker:
     started_ts: float
+    run_observed_cache_read_tokens: int = 0
+    run_observed_fresh_input_tokens: int = 0
+    run_observed_output_tokens: int = 0
     run_live_cache_tokens: int = 0
     run_guard_rescued_tokens: int = 0
     run_handoff_rescued_tokens: int = 0
+    run_modeled_handoff_tokens: int = 0
     run_live_steps: int = 0
-    _claimed_handoffs: Set[str] = field(default_factory=set)
+    _claimed_handoffs: OrderedDict[str, bool] = field(default_factory=OrderedDict)
+    _seen_step_keys: OrderedDict[Tuple[str, int, float], bool] = field(default_factory=OrderedDict)
 
     def record_live_updates(
         self,
@@ -457,23 +506,78 @@ class SavingsTracker:
     ) -> bool:
         if not updated_steps:
             return False
+        changed = False
         for sid, new_steps in updated_steps.items():
             s_ledger = sessions.get(sid)
             if not s_ledger:
                 continue
-            base_pos = len(s_ledger.steps) - len(new_steps)
-            for offset, rec in enumerate(new_steps):
-                pos = base_pos + offset
+            step_pos_by_id = {id(st): idx for idx, st in enumerate(s_ledger.steps)}
+            for rec in new_steps:
+                skey = (sid, int(rec.step_index), round(float(rec.timestamp or 0.0), 3))
+                if skey in self._seen_step_keys:
+                    continue
+                self._seen_step_keys[skey] = True
+                while len(self._seen_step_keys) > 4096:
+                    self._seen_step_keys.popitem(last=False)
+
+                changed = True
+                pos = step_pos_by_id.get(id(rec), max(0, len(s_ledger.steps) - 1))
                 prev_ts = s_ledger.steps[pos - 1].timestamp if pos > 0 else 0.0
                 self.run_live_steps += 1
                 settings.lifetime_live_steps += 1
+
                 if rec.cache_read_tokens > 0:
+                    self.run_observed_cache_read_tokens += rec.cache_read_tokens
                     self.run_live_cache_tokens += rec.cache_read_tokens
-                    settings.lifetime_saved_tokens += rec.cache_read_tokens
+                    settings.lifetime_observed_cache_read_tokens += rec.cache_read_tokens
                     if not rec.is_cache_miss and prev_ts > 0 and guardian.consume_cycle_rescue(sid, prev_ts):
                         self.run_guard_rescued_tokens += rec.cache_read_tokens
                         settings.lifetime_guard_rescued_tokens += rec.cache_read_tokens
-        return True
+                        settings.lifetime_saved_tokens += rec.cache_read_tokens
+                if rec.input_tokens > 0:
+                    self.run_observed_fresh_input_tokens += rec.input_tokens
+                    settings.lifetime_observed_fresh_input_tokens += rec.input_tokens
+                if rec.output_tokens > 0:
+                    self.run_observed_output_tokens += rec.output_tokens
+                    settings.lifetime_observed_output_tokens += rec.output_tokens
+        return changed
+
+    def record_handoff_rescue(
+        self,
+        ledger: Optional[SessionLedger],
+        handoff_md: str,
+        now: float,
+        ttl_seconds: float,
+        settings: HudSettings,
+        shadow_tax_tokens: int = 0,
+        confirmed: bool = True,
+    ) -> int:
+        if ledger is None or not ledger.steps or ledger.last_touch_ts <= 0:
+            return 0
+        ttl_rem = max(0.0, ttl_seconds - max(0.0, now - ledger.last_touch_ts))
+        if ttl_rem > 0.0:
+            return 0
+        # Deduplicate cut-loss savings across runs using persisted claimed_handoff_cycles.
+        hkey = f"{ledger.session_id}:{int(ledger.last_touch_ts)}"
+        if hkey in self._claimed_handoffs or hkey in settings.claimed_handoff_cycles:
+            return 0
+        est_handoff = max(100, len(handoff_md) // 4)
+        tax_baseline = max(0, int(shadow_tax_tokens))
+        saved = max(0, ledger.steps[-1].context_tokens - est_handoff - tax_baseline)
+        if saved <= 0:
+            return 0
+        if not confirmed:
+            return saved
+        _bounded_od_add(self._claimed_handoffs, hkey, True, max_size=200)
+        settings.claimed_handoff_cycles.append(hkey)
+        if len(settings.claimed_handoff_cycles) > 100:
+            settings.claimed_handoff_cycles = settings.claimed_handoff_cycles[-100:]
+        self.run_handoff_rescued_tokens += saved
+        self.run_modeled_handoff_tokens += saved
+        settings.lifetime_handoff_rescued_tokens += saved
+        settings.lifetime_modeled_handoff_tokens += saved
+        settings.lifetime_saved_tokens += saved
+        return saved
 
     def record_handoff_cutloss(
         self,
@@ -482,50 +586,106 @@ class SavingsTracker:
         now: float,
         ttl_seconds: float,
         settings: HudSettings,
+        shadow_tax_tokens: int = 0,
+        confirmed: bool = True,
     ) -> int:
-        if ledger is None or not ledger.steps or ledger.last_touch_ts <= 0:
-            return 0
-        ttl_rem = max(0.0, ttl_seconds - max(0.0, now - ledger.last_touch_ts))
-        if ttl_rem > 0.0:
-            return 0
-        # Deduplicate cut-loss savings by session cycle so repeated clicks never inflate total.
-        hkey = f"{ledger.session_id}:{int(ledger.last_touch_ts)}"
-        if hkey in self._claimed_handoffs:
-            return 0
-        est_handoff = max(100, len(handoff_md) // 4)
-        saved = max(0, ledger.steps[-1].context_tokens - est_handoff)
-        if saved <= 0:
-            return 0
-        if len(self._claimed_handoffs) >= 50:
-            self._claimed_handoffs.clear()
-        self._claimed_handoffs.add(hkey)
-        self.run_handoff_rescued_tokens += saved
-        settings.lifetime_handoff_rescued_tokens += saved
-        settings.lifetime_saved_tokens += saved
-        return saved
+        return self.record_handoff_rescue(
+            ledger=ledger,
+            handoff_md=handoff_md,
+            now=now,
+            ttl_seconds=ttl_seconds,
+            settings=settings,
+            shadow_tax_tokens=shadow_tax_tokens,
+            confirmed=confirmed,
+        )
 
     def reset(self, now: float, settings: HudSettings) -> None:
         self.started_ts = now
+        self.run_observed_cache_read_tokens = 0
+        self.run_observed_fresh_input_tokens = 0
+        self.run_observed_output_tokens = 0
         self.run_live_cache_tokens = 0
         self.run_guard_rescued_tokens = 0
         self.run_handoff_rescued_tokens = 0
+        self.run_modeled_handoff_tokens = 0
         self.run_live_steps = 0
         self._claimed_handoffs.clear()
+        self._seen_step_keys.clear()
         settings.lifetime_saved_tokens = 0
         settings.lifetime_guard_rescued_tokens = 0
         settings.lifetime_handoff_rescued_tokens = 0
+        settings.lifetime_modeled_handoff_tokens = 0
+        settings.lifetime_observed_cache_read_tokens = 0
+        settings.lifetime_observed_fresh_input_tokens = 0
+        settings.lifetime_observed_output_tokens = 0
         settings.lifetime_live_steps = 0
+        settings.claimed_handoff_cycles = []
 
-    def to_dict(self, settings: HudSettings) -> Dict[str, Any]:
+    def to_dict(
+        self,
+        settings: HudSettings,
+        dup_read_saved_tokens: int = 0,
+        cmd_diet_saved_tokens: int = 0,
+    ) -> Dict[str, Any]:
+        run_attributed_saved = self.run_guard_rescued_tokens + self.run_modeled_handoff_tokens
+        lifetime_attributed_saved = (
+            int(settings.lifetime_guard_rescued_tokens) + int(settings.lifetime_modeled_handoff_tokens)
+        )
         return {
             "hud_started_ts": self.started_ts,
-            "run_total_saved_tokens": self.run_live_cache_tokens + self.run_handoff_rescued_tokens,
+            "run_total_saved_tokens": run_attributed_saved,
             "run_live_cache_tokens": self.run_live_cache_tokens,
             "run_guard_rescued_tokens": self.run_guard_rescued_tokens,
             "run_handoff_rescued_tokens": self.run_handoff_rescued_tokens,
+            "run_modeled_handoff_tokens": self.run_modeled_handoff_tokens,
             "run_live_steps": self.run_live_steps,
-            "lifetime_saved_tokens": settings.lifetime_saved_tokens,
+            "lifetime_saved_tokens": lifetime_attributed_saved,
             "lifetime_guard_rescued_tokens": settings.lifetime_guard_rescued_tokens,
             "lifetime_handoff_rescued_tokens": settings.lifetime_handoff_rescued_tokens,
+            "lifetime_modeled_handoff_tokens": settings.lifetime_modeled_handoff_tokens,
+            "lifetime_observed_cache_read_tokens": settings.lifetime_observed_cache_read_tokens,
             "lifetime_live_steps": settings.lifetime_live_steps,
+            "observed_cache_read_tokens": {
+                "run": self.run_observed_cache_read_tokens,
+                "lifetime": settings.lifetime_observed_cache_read_tokens,
+                "provenance": "observed_provider_telemetry",
+                "claimed_as_kenshield_savings": False,
+            },
+            "observed_fresh_input_tokens": {
+                "run": self.run_observed_fresh_input_tokens,
+                "lifetime": settings.lifetime_observed_fresh_input_tokens,
+                "provenance": "observed_provider_telemetry",
+            },
+            "observed_output_tokens": {
+                "run": self.run_observed_output_tokens,
+                "lifetime": settings.lifetime_observed_output_tokens,
+                "provenance": "observed_provider_telemetry",
+            },
+            "guard_event_metrics": {
+                "ttl_warning_followup_tokens": {
+                    "tokens": int(settings.lifetime_guard_rescued_tokens),
+                    "run_tokens": self.run_guard_rescued_tokens,
+                    "formula": "sum(cache_read_tokens on warm follow-up immediately after 30s/90s TTL alert)",
+                    "provenance": "correlated_guard_event",
+                    "caveat": "Correlated with prior TTL alert; does not prove causality.",
+                },
+                "dup_read_blocked_est_tokens": {
+                    "tokens": int(dup_read_saved_tokens),
+                    "formula": "sum(blocked_slice_bytes // 4)",
+                    "provenance": "hook_prevention_estimate",
+                    "caveat": "Heuristic ~4 bytes/token estimate of blocked repeat reads.",
+                },
+                "cmd_diet_compressed_est_tokens": {
+                    "tokens": int(cmd_diet_saved_tokens),
+                    "formula": "sum((raw_bytes - compressed_bytes) // 4)",
+                    "provenance": "wrapper_compression_estimate",
+                    "caveat": "Byte-to-token ~4:1 estimate of truncated command output lines.",
+                },
+            },
+            "modeled_handoff_opportunity_tokens": {
+                "run": self.run_modeled_handoff_tokens,
+                "lifetime": settings.lifetime_modeled_handoff_tokens,
+                "provenance": "modeled_baseline_comparison",
+                "caveat": "Modeled delta: max(0, context_tokens - handoff_prompt - shadow_tax).",
+            },
         }

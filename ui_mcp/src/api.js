@@ -2,24 +2,18 @@ export const getMcpBridge = () => (typeof window !== "undefined" ? window.__MCP_
 
 export async function apiGet(url) {
   const bridge = getMcpBridge();
-  if (bridge) {
-    return bridge.getApi(url);
+  if (!bridge) {
+    return { ok: false, error: "MCP App bridge is unavailable." };
   }
-  const resp = await fetch(url, { cache: "no-store" });
-  return resp.json();
+  return bridge.getApi(url);
 }
 
 export async function apiPost(url, body = {}) {
   const bridge = getMcpBridge();
-  if (bridge) {
-    return bridge.postApi(url, body);
+  if (!bridge) {
+    return { ok: false, error: "MCP App bridge is unavailable." };
   }
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return resp.json();
+  return bridge.postApi(url, body);
 }
 
 export async function safeCopyText(text) {
@@ -97,8 +91,10 @@ export function playWebAlertChime(level = "warn") {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
+    const normLevel = String(level || "warn").toLowerCase();
     const ctx = new AudioCtx();
-    const tones = level === "critical" ? [880, 660, 880] : level === "expired" ? [520, 390] : [740, 880];
+    const tones =
+      normLevel === "critical" ? [880, 660, 880] : normLevel === "expired" ? [520, 390] : [740, 880];
     let t = ctx.currentTime + 0.01;
     for (const freq of tones) {
       const osc = ctx.createOscillator();
